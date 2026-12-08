@@ -994,7 +994,6 @@ def get_transfnal (mol, otxc):
 
 class colle_salvetti_corr (otfnal):
 
-
     def __init__(self, mol, **kwargs):
         super().__init__(mol, **kwargs)
         self.otxc = 'Colle_Salvetti'
@@ -1014,6 +1013,9 @@ class colle_salvetti_corr (otfnal):
         r''' Colle & Salvetti, Theor. Chim. Acta 37, 329 (1975)
         see also Lee, Yang, Parr, Phys. Rev. B 37, 785 (1988)
         [Eq. (3)]'''
+        # TODO: The meaning of Pi[4] has changed since this broken code was originally written.
+        # It used to mean nabla_u^2 Pi(r+u/2;r-u/2)|u=0 (u = r1-r2), which can now be recovered as
+        # (Pi[4] - 8*Pi[5])/4. See the docstring of otpd.get_ontop_pair_density.
 
         a, b, c, d = self.CS_a, self.CS_b, self.CS_c, self.CS_d
         rho_tot = rho[0,0] + rho[1,0]

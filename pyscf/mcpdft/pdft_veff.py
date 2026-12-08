@@ -128,7 +128,7 @@ def kernel(ot, dm1s, cascm2, mo_coeff, ncore, ncas,
     gc.collect()
     remaining_floats = (max_memory - current_memory()[0]) * 1e6 / 8
     nderiv_rho = (1, 4, 5)[dens_deriv]
-    nderiv_Pi = (1, 4)[ot.Pi_deriv]
+    nderiv_Pi = (1, 4, 6)[ot.Pi_deriv]
     nderiv_ao = (1,4,10)[dens_deriv]
     ncols = 4 + nderiv_rho * nao  # ao, weight, coords
     ncols += nderiv_rho * 4 + nderiv_Pi  # rho, rho_a, rho_c, Pi

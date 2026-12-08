@@ -104,7 +104,7 @@ def get_ontop_response(
     t1 = logger.timer(mc, "L-PDFT HlFn quadrature setup", *t0)
 
     ndao = (1, 4)[ot.dens_deriv]
-    ndpi = (1, 4)[ot.Pi_deriv]
+    ndpi = (1, 4, 6)[ot.Pi_deriv]
     ncols = 1.05 * 3 * (ndao * nao + nocc) + max(ndao * nao, ndpi * ncas * ncas)
     # I have no idea if this is actually the correct number of columns, but I have a feeling it is not since I should
     # be accounting for the extra rows from feff stuff...

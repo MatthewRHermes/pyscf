@@ -791,7 +791,12 @@ class ftransfnal (transfnal):
         self._numint._xc_type = ft_xc_type.__get__(self._numint)
         self._init_info ()
 
-    Pi_deriv = transfnal.dens_deriv
+    @property
+    def Pi_deriv (self):
+        # TODO(ftMGGA): return self.dens_deriv once otpd deriv=2 provides
+        # lapl(Pi) and tau_Pi in the MGGA row layout. Until then, tau is
+        # translated as in transfnal (no tau_zeta terms).
+        return min (self.dens_deriv, 1)
 
     def get_rho_translated (self, Pi, rho):
         r''' Compute the "fully-translated" alpha and beta densities
@@ -944,7 +949,12 @@ def _sanity_check_ftot(xc_code):
     raise the warning for fully-translated MGGAs or custom functionals.
     '''
     xc_type = libxc.xc_type(xc_code)
-    if xc_type not in ['LDA', 'GGA']:
+    if xc_type == 'MGGA':
+        # TODO(ftMGGA): remove once tau translation is implemented
+        import warnings
+        warnings.warn ("fully-translated MGGA on-top functionals are "
+                       "under development; energies are NOT correct")
+    elif xc_type not in ['LDA', 'GGA']:
         msg = f"fully-translated {xc_type} on-top functionals are not defined"
         raise NotImplementedError(msg)
 

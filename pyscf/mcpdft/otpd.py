@@ -37,7 +37,7 @@ def _grid_ao2mo (mol, ao, mo_coeff, non0tab=None, shls_slice=None,
 
 
 def get_ontop_pair_density (ot, rho, ao, cascm2, mo_cas, deriv=0,
-        non0tab=None):
+        non0tab=None, with_lapl=True):
     r'''Compute the on-top pair density and its derivatives on a grid:
 
     Pi(r) = i(r)*j(r)*k(r)*l(r)*d_ijkl / 2
@@ -69,14 +69,25 @@ def get_ontop_pair_density (ot, rho, ao, cascm2, mo_cas, deriv=0,
 
     Kwargs:
         deriv : derivative order through which to calculate.
-            deriv > 1 not implemented
         non0tab : as in pyscf.dft.gen_grid and pyscf.dft.numint
+        with_lapl : logical
+            Only used if deriv > 1. As in pyscf.dft.numint.eval_rho:
+            whether to include the Laplacian. Must match the layout of
+            rho: rho[:,5] is tau if True, and rho[:,4] is tau if False.
 
     Returns : ndarray of shape (*,ngrids)
-        The on-top pair density and its derivatives if requested
+        The on-top pair density and its derivatives if requested, packed
+        like the MGGA densities of pyscf.dft.numint.eval_rho:
         deriv = 0 : value (1d array)
         deriv = 1 : value, d/dx, d/dy, d/dz
-        deriv = 2 : value, d/dx, d/dy, d/dz, d^2/d|r1-r2|^2_(r1=r2)
+        deriv = 2 : value, d/dx, d/dy, d/dz, [nabla^2,] tau_Pi
+        where the "kinetic" pair density is
+            tau_Pi = 1/2 nabla_r1 . nabla_r2 Pi(r1;r2)|(r1=r2=r)
+                   = 1/8 (nabla_r^2 - nabla_s^2) Pi(r+s;r-s)|(s=0)
+        and Pi(r1;r2) is the diagonal of the pair density matrix with
+        Pi(r;r) = Pi(r). The "off-top Laplacian" in the s = (r1-r2)/2
+        convention is nabla_s^2 Pi(r+s;r-s) = nabla^2 Pi - 8 tau_Pi; in the
+        u = r1-r2 convention it is 1/4 of that.
     '''
     # Fix dimensionality of rho and ao
     rho_reshape = False
@@ -90,7 +101,8 @@ def get_ontop_pair_density (ot, rho, ao, cascm2, mo_cas, deriv=0,
 
     # First cumulant and derivatives (chain rule! product rule!)
     t0 = (logger.process_clock (), logger.perf_counter ())
-    Pi_shape = ((1,4,5)[deriv], rho.shape[-1])
+    Pi_shape = ((1,4,5+int(with_lapl))[deriv], rho.shape[-1])
+    TAU = 4 + int(with_lapl) # row of tau in rho and tau_Pi in Pi
     Pi = np.zeros(Pi_shape, dtype=rho.dtype)
     Pi[0] = rho[0,0] * rho[1,0]
     if deriv > 0:
@@ -99,12 +111,17 @@ def get_ontop_pair_density (ot, rho, ao, cascm2, mo_cas, deriv=0,
         for ideriv in range(1,4):
             Pi[ideriv] = rho[0,ideriv]*rho[1,0] + rho[0,0]*rho[1,ideriv]
     if deriv > 1:
-        assert (rho.shape[1] >= 6), rho.shape
-        assert (ao.shape[0] >= 10), ao.shape
-        Pi[4] = -(rho[:,1:4].sum (0).conjugate () * rho[:,1:4].sum (0)).sum (0)
-        Pi[4] /= 4.0
-        Pi[4] += rho[0,0]*(rho[1,4]/4 + rho[0,5]*2)
-        Pi[4] += rho[1,0]*(rho[0,4]/4 + rho[1,5]*2)
+        assert (rho.shape[1] > TAU), rho.shape
+        if with_lapl:
+            assert (ao.shape[0] >= 10), ao.shape
+            Pi[4] = rho[0,0]*rho[1,4] + rho[1,0]*rho[0,4]
+            Pi[4] += 2 * (rho[0,1:4] * rho[1,1:4]).sum (0)
+        # Pi(r1;r2) = 1/2 [rho(r1) rho(r2) - sum_s |gamma_s(r1,r2)|^2]
+        # -> tau_Pi = 1/4 |rho'|^2 - sum_s (1/8 |rho_s'|^2 + rho_s tau_s)
+        grad = rho[:,1:4].sum (0)
+        Pi[TAU] = (grad * grad).sum (0) / 4
+        Pi[TAU] -= (rho[:,1:4] * rho[:,1:4]).sum ((0,1)) / 8
+        Pi[TAU] -= (rho[:,0] * rho[:,TAU]).sum (0)
     t0 = logger.timer_debug1 (ot, 'otpd first cumulant', *t0)
 
     # Second cumulant and derivatives (chain rule! product rule!)
@@ -134,26 +151,32 @@ def get_ontop_pair_density (ot, rho, ao, cascm2, mo_cas, deriv=0,
             # r_1aij, P_0aij -> P_1a
             t0 = logger.timer_debug1 (ot, 'otpd second cumulant 1st derivative'
                 f' ({ideriv})', *t0)
-    if deriv > 1: # The fifth slot is allocated to the "off-top Laplacian,"
-        # i.e., nabla_(r1-r2)^2 Pi(r1,r2)|(r1=r2)
-        # nabla_off^2 Pi = 1/2 d^ik_jl * ([nabla_r^2 phi_i] phi_j phi_k phi_l
-        # + {1 - p_jk - p_jl}[nabla_r phi_i . nabla_r phi_j] phi_k phi_l)
+    if deriv > 1:
+        # Let P_ij(r) = phi_i(r) phi_j(r) and gridkern[x]_ij = phi_i^x phi_j
+        # so that P_ij^x = gridkern[x]_ij + gridkern[x]_ji. Then
+        # tau_Pi = 1/4 P_ij' . cm_ijkl P_kl'
+        # nabla^2 Pi = (nabla^2 P_ij) cm_ijkl P_kl + P_ij' . cm_ijkl P_kl'
         # using four-fold symmetry a lot! be careful!
-        XX, YY, ZZ = 4, 7, 9
-        gridkern[4]  = (grid2amo[[XX,YY,ZZ],:,:,np.newaxis].sum (0)
-            * grid2amo[0,:,np.newaxis,:])
-        # r_2ai, r_0aj -> r_2aij
-        gridkern[4] += (grid2amo[1:4,:,:,np.newaxis]
-            * grid2amo[1:4,:,np.newaxis,:]).sum (0)
-        # r_1ai, r_1aj -> r_2aij
         wrk1 = np.tensordot (gridkern[1:4], cascm2, axes=2)
         # r_1aij, P_ijkl -> P_1akl
-        Pi[4] += (gridkern[4] * wrk0).sum ((1,2)) / 2
-        # r_2aij, P_0aij -> P_2a
-        Pi[4] -= ((gridkern[1:4] + gridkern[1:4].transpose (0, 1, 3, 2))
+        tau_Pi = ((gridkern[1:4] + gridkern[1:4].transpose (0,1,3,2))
             * wrk1).sum ((0,2,3)) / 2
-        # r_1aij, P_1aij -> P_2a
-        t0 = logger.timer (ot, 'otpd second cumulant off-top Laplacian', *t0)
+        # r_1aij, P_1aij -> P_a
+        Pi[TAU] += tau_Pi
+        t0 = logger.timer_debug1 (ot, 'otpd second cumulant tau', *t0)
+        if with_lapl:
+            XX, YY, ZZ = 4, 7, 9
+            gridkern[4]  = (grid2amo[[XX,YY,ZZ],:,:,np.newaxis].sum (0)
+                * grid2amo[0,:,np.newaxis,:])
+            # r_2ai, r_0aj -> r_2aij
+            gridkern[4] += (grid2amo[1:4,:,:,np.newaxis]
+                * grid2amo[1:4,:,np.newaxis,:]).sum (0)
+            # r_1ai, r_1aj -> r_2aij
+            Pi[4] += (gridkern[4] * wrk0).sum ((1,2)) * 2
+            # r_2aij, P_0aij -> P_2a
+            Pi[4] += 4 * tau_Pi
+            t0 = logger.timer_debug1 (ot, 'otpd second cumulant Laplacian',
+                *t0)
 
     # Unfix dimensionality of rho, ao, and Pi
     # if Pi.shape[0] == 1:

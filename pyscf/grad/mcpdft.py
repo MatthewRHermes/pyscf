@@ -259,7 +259,7 @@ def mcpdft_HellmanFeynman_grad (mc, ot, veff1, veff2, mo_coeff=None, ci=None,
     ao_deriv = (1, 2, 2)[ot.dens_deriv]
     ndao = (1, 4, 10)[ao_deriv]
     ndrho = (1, 4, 5)[ot.dens_deriv]
-    ndpi = (1, 4)[ot.Pi_deriv]
+    ndpi = (1, 4, 6)[ot.Pi_deriv]
     ncols = 1.05 * 3 * (ndao * (nao + nocc) + max(ndrho * nao, ndpi * ncas * ncas))
 
     for ia, (coords, w0, w1) in enumerate (rks_grad.grids_response_cc (

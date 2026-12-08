@@ -54,6 +54,29 @@ def get_rho_ref (dm1s, ao):
     return rho 
 
 def get_Pi_ref (dm2, ao):
+    '''Pi, grad Pi, lapl Pi, tau_Pi, from P_ij(r) = phi_i(r) phi_j(r):
+    Pi(r1;r2) = 1/2 P_ij(r1) dm2_ijkl P_kl(r2)'''
+    nderiv, ngrid, nao = ao.shape
+    XX, YY, ZZ = 4, 7, 9
+    P = np.einsum ('ai,aj->aij', ao[0], ao[0])
+    dP = np.einsum ('cai,aj->caij', ao[1:4], ao[0])
+    dP += dP.transpose (0,1,3,2)
+    d2P = np.einsum ('ai,aj->aij', ao[XX]+ao[YY]+ao[ZZ], ao[0])
+    d2P += d2P.transpose (0,2,1)
+    d2P += 2 * np.einsum ('cai,caj->aij', ao[1:4], ao[1:4])
+    Pi = np.zeros ((6,ngrid))
+    Pi[0] = np.einsum ('aij,ijkl,akl->a', P, dm2, P) / 2
+    Pi[1:4] = np.einsum ('caij,ijkl,akl->ca', dP, dm2, P) / 2
+    Pi[1:4] += np.einsum ('aij,ijkl,cakl->ca', P, dm2, dP) / 2
+    Pi[4] = np.einsum ('aij,ijkl,akl->a', d2P, dm2, P) / 2
+    Pi[4] += np.einsum ('aij,ijkl,akl->a', P, dm2, d2P) / 2
+    Pi[4] += np.einsum ('caij,ijkl,cakl->a', dP, dm2, dP)
+    Pi[5] = np.einsum ('caij,ijkl,cakl->a', dP, dm2, dP) / 4
+    return Pi
+
+def get_Pi_offtop_ref (dm2, ao):
+    '''Pi, grad Pi, and nabla_u^2 Pi(r+u/2;r-u/2)|(u=0), the old layout
+    of get_ontop_pair_density with deriv=2'''
     nderiv, ngrid, nao = ao.shape
     Pi = np.zeros ((5,ngrid))
     Pi[:4]   = np.einsum ('ijkl,cai,aj,ak,al->ca', dm2,
@@ -174,6 +197,8 @@ class KnownValues(unittest.TestCase):
                 with self.subTest (mol=mol, state=state):
                     ot, ni = mc.otfnal, mc.otfnal._numint
                     make_rho = tuple (ni._gen_rho_evaluator (ot.mol, dm1s[i], 1) for i in range (2))
+                    make_rho_nl = tuple (ni._gen_rho_evaluator (ot.mol, dm1s[i], 1, with_lapl=False)
+                                         for i in range (2))
                     dm2_ao = get_dm2_ao (mc, mc.mo_coeff, casdm1, casdm2)
                     for ao, mask, weight, coords in ni.block_loop (ot.mol, ot.grids, nao, 2, 2000):
                         rho = np.array ([m[0] (0, ao, mask, 'MGGA') for m in make_rho])
@@ -182,6 +207,16 @@ class KnownValues(unittest.TestCase):
                             non0tab=mask)
                         Pi_ref = get_Pi_ref (dm2_ao, ao)
                         self.assertAlmostEqual (lib.fp (Pi_test), lib.fp (Pi_ref), 10)
+                        # off-top Laplacian
+                        offtop_test = Pi_test[4] - 8*Pi_test[5]
+                        offtop_ref = 4*get_Pi_offtop_ref (dm2_ao, ao)[4]
+                        self.assertAlmostEqual (lib.fp (offtop_test), lib.fp (offtop_ref), 10)
+                        # without Laplacian
+                        rho_nl = np.array ([m[0] (0, ao[:4], mask, 'MGGA') for m in make_rho_nl])
+                        Pi_test_nl = get_ontop_pair_density (
+                            ot, rho_nl, ao[:4], cascm2, mo_cas, deriv=2,
+                            non0tab=mask, with_lapl=False)
+                        self.assertAlmostEqual (lib.fp (Pi_test_nl), lib.fp (Pi_ref[[0,1,2,3,5]]), 10)
                         mo = _grid_ao2mo (ot.mol, ao, mc.mo_coeff, non0tab=mask)
                         drho, dPi = density_orbital_derivative (
                             ot, ncore, ncas, casdm1s, cascm2, rho, mo, deriv=1,

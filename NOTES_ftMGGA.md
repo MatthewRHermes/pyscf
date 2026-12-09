@@ -68,11 +68,24 @@ effectively use.
 The τ=1e-15 fudge that `eval_ot` already applied (one spin's tau < 1e-15 while the other's
 is not) now also zeroes that spin's `vtau`, since the fudged value is a constant.
 
-**Not decided (checklist item 1 still unchecked):** whether the *energy* should keep
-LiBXC's cap-sigma treatment or use something else, e.g. raising tau_t to the von
-Weizsäcker value `sigma_t/(8 rho_t)` (an exact constraint), which would keep the gradient
-information that capping sigma throws away. The derivatives are now consistent with
-whatever LiBXC does, so either choice is self-consistent.
+**Not decided (checklist item 1 still unchecked), but there is now evidence:** should
+the *energy* keep LiBXC's sigma cap, or raise tau_t to the von Weizsäcker value
+`sigma_t/(8 rho_t)`, which is an exact constraint? I implemented the second as an
+**opt-in**, `ftransfnal.tau_floor = 'vW'` (`tfnal_derivs._apply_tau_floor` plus its chain
+rule, with the same 1e-6 band). The default stays `None`, i.e. LiBXC's cap, so the energies
+of commit 448ad2946 are unchanged.
+
+The evidence comes from the LiF L-PDFT scan
+(`~/Calculations/possible_lpdft_bug/ftMGGA_auto/lif_curve.py`). With the default, L-ftM06L
+at R = 4.0 Å is 90 kcal/mol below L-tM06L, against a smooth 27 kcal/mol at the
+neighbouring points, and the gap is 134 kcal/mol where L-tM06L gives 6.6. I traced it to
+about four grid points in the zeta smoothing window (R ≈ 0.947), where tau_b^t ≈ 5e-7 but
+tau_W,b ≈ 6e-4. There vtau_Pi ≈ ±1e5 and vPi ≈ ±6e5, and the signs flip between two
+SA-CASSCF solutions that differ by 1e-6 Eh. The SA-density E_ot agrees to 3e-6, so it is
+the linearisation that breaks. With `tau_floor = 'vW'` the curve is smooth (R = 4.0:
+offset −28.1 kcal/mol, gap 9.1). V3+ L-ftM06L is unchanged by the floor (1639.6 cm^-1).
+**My recommendation is to make 'vW' the default**, but that changes energies, so it is your
+call.
 
 ### B. Conditioning near full polarisation
 
@@ -87,8 +100,35 @@ well-conditioned points. The integrated tests (below) pass anyway, so I left it 
 - `get_eff_2body(..., aosym='s4')` crashes in `_contract_ao1_ao2`'s `symm` branch. This
   predates the branch and nothing calls it (everything uses `aosym=1`/`'s1'`), so it is
   noted but not fixed.
+- L-PDFT built on a CASCI parent (`mcpdft.CASCI(...).multi_state(..., 'lin')`) crashes in
+  `lpdft.dump_chk` (`'LINPDFT' object has no attribute 'chk_ci'`). This predates the
+  branch, is not ftMGGA-specific, and is not fixed; the scripts use CASSCF parents instead.
 - No new `ppaa` laziness: L-PDFT energies never use `ppaa`, but full mode now computes the
   correction anyway.
+
+## Results (details in `~/Calculations/possible_lpdft_bug/ftMGGA_auto/README.md`)
+
+- **V3+ 10 triplets (the target table, def2-TZVP):** L-ftM06L puts 3P 1639.6 cm^-1 above
+  3F, with both terms exactly degenerate. L-tM06L gives 0 for everything, and CASSCF gives
+  16448.2. The same-spin interaction is restored, but it is only about 10% of the CASSCF
+  splitting.
+- **LiF:** see judgement call A. With the vW floor, L-ftM06L tracks L-tM06L with a roughly
+  constant −27 kcal/mol offset and similar gaps.
+- **[Fe(H2O)6]2+ (6,5) spin gap:** see the README (it was still running when this was
+  written).
+
+## Checklist status (my read; `.github/ftmgga_checklist.md` is untracked and I did not edit it)
+
+- Negative translated tau: **open**. Derivatives are now consistent for either treatment;
+  the energy treatment is your decision (see A).
+- Smoothing of zeta(r,s): **open**. The LiF outlier sits in the smoothing window, so
+  the smoothing is implicated too.
+- Laplacian MGGAs: **can be checked**; they now raise `NotImplementedError`.
+- Single-determinant unit test: **can be checked** (`test_ftmgga.test_single_det_limit`).
+- Potentials work and are tested, and feff/gradients raise: **can be checked**. Second
+  derivatives raise `NotImplementedError("Meta-GGA functional Hessians")` from
+  `tfnal_derivs.eval_ot`, as they already did for all MGGAs.
+- Remove the PROTOTYPE warning: open (it depends on the two open items above).
 
 ## Tests
 
@@ -100,6 +140,11 @@ well-conditioned points. The integrated tests (below) pass anyway, so I left it 
   - **(pq|rs) != (ps|rq) for ftM06L, and = to 1e-10 for tM06L** (aaaa, ppaa and k_pc/j_pc);
   - Laplacian functional guard;
   - `fot` guard.
+- Single-state check: with weights (1,0), the L-PDFT H_00 equals the MC-PDFT energy of
+  state 0 to about 1e-14 for tM06L, ftM06L and ftPBE. This is only a plumbing check,
+  because `hconst` makes it hold by construction.
+- With `tau_floor = 'vW'`, `test_de` and the `_ERIS` comparison also pass
+  (`test_ftmgga.test_tau_floor_chain_rule` tests the floor's chain rule).
 - `test_pdft_veff.py`: `ftM06L` added to `test_de` and `test_veff_ao2mo`.
   - `test_de` (energy gradient from veff1/veff2 against finite differences of the
     MC-PDFT energy) passes for H2 and LiH, singlet and triplet. Sabotaging the tau_Pi

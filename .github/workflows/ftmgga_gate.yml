@@ -1,0 +1,28 @@
+# TODO(ftMGGA): delete this file (see .github/ftmgga_checklist.md)
+name: ftMGGA prototype gate
+
+on: [push, pull_request]
+
+jobs:
+  gate:
+    # Skipped (counts as passing) everywhere except pyscf/pyscf, including on
+    # forks and on PRs between branches of a fork
+    if: github.repository == 'pyscf/pyscf'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+    - name: Check prototype checklist and markers
+      run: |
+        status=0
+        if grep -n '^- \[ \]' .github/ftmgga_checklist.md; then
+          echo "::error::Unchecked items in .github/ftmgga_checklist.md"
+          status=1
+        fi
+        if git grep -n 'TODO(ftMGGA)' -- . \
+            ':!.github/ftmgga_checklist.md' \
+            ':!.github/workflows/ftmgga_gate.yml'; then
+          echo "::error::TODO(ftMGGA) markers remain"
+          status=1
+        fi
+        exit $status

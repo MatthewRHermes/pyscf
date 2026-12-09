@@ -280,7 +280,7 @@ def energy_ot (ot, casdm1s, casdm2, mo_coeff, ncore, max_memory=2000, hermi=1):
         rho = np.asarray ([m[0] (0, ao, mask, xctype) for m in make_rho])
         t0 = logger.timer (ot, 'untransformed density', *t0)
         Pi = get_ontop_pair_density (ot, rho, ao, cascm2, mo_cas,
-            Pi_deriv, mask)
+            Pi_deriv, mask, with_lapl=False)
         t0 = logger.timer (ot, 'on-top pair density calculation', *t0)
         if rho.ndim == 2:
             rho = np.expand_dims (rho, 1)
@@ -499,7 +499,7 @@ class transfnal (otfnal):
 
         # For 0 <= ratio < 1 and 0 <= rho, correct spin density using on-top
         # density
-        nderiv_R = Pi.shape[0] if _fn_deriv else 1
+        nderiv_R = min (Pi.shape[0], 4) if _fn_deriv else 1
         R = self.get_ratio (Pi[0:nderiv_R,:], rho_avg[0:nderiv_R,:])
         zeta = self.get_zeta (R, fn_deriv=_fn_deriv)
 
@@ -791,12 +791,7 @@ class ftransfnal (transfnal):
         self._numint._xc_type = ft_xc_type.__get__(self._numint)
         self._init_info ()
 
-    @property
-    def Pi_deriv (self):
-        # TODO(ftMGGA): return self.dens_deriv once otpd deriv=2 provides
-        # lapl(Pi) and tau_Pi in the MGGA row layout. Until then, tau is
-        # translated as in transfnal (no tau_zeta terms).
-        return min (self.dens_deriv, 1)
+    Pi_deriv = transfnal.dens_deriv
 
     def get_rho_translated (self, Pi, rho):
         r''' Compute the "fully-translated" alpha and beta densities
@@ -829,6 +824,9 @@ class ftransfnal (transfnal):
         w = (rho_avg[0] * zeta[1])[None,:] * R[1:4]
         rho_ft[0][1:4] += w
         rho_ft[1][1:4] -= w
+
+        # TODO(ftMGGA): add the tau_zeta terms using tau_Pi = Pi[-1]. Until
+        # then, tau is translated as in transfnal.
 
         return rho_ft
 

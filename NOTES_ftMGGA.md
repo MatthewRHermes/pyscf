@@ -114,8 +114,10 @@ well-conditioned points. The integrated tests (below) pass anyway, so I left it 
   splitting.
 - **LiF:** see judgement call A. With the vW floor, L-ftM06L tracks L-tM06L with a roughly
   constant −27 kcal/mol offset and similar gaps.
-- **[Fe(H2O)6]2+ (6,5) spin gap:** see the README (it was still running when this was
-  written).
+- **[Fe(H2O)6]2+ (6,5) spin gap: not done.** Both default-guess ROHF solutions are
+  charge-transfer states (HS: d10 with ligand-hole SOMOs; LS 340 kcal/mol below HS), so
+  the CASSCF(6,5) built on them is meaningless. It needs a proper Fe(II) d6 initial guess;
+  see the README.
 
 ## Checklist status (my read; `.github/ftmgga_checklist.md` is untracked and I did not edit it)
 

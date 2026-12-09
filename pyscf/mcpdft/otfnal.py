@@ -16,6 +16,7 @@
 
 import numpy as np
 import copy
+import warnings
 from scipy import linalg
 from pyscf import lib, dft
 from pyscf.lib import logger
@@ -25,6 +26,10 @@ from pyscf.dft.numint import _NumInt, NumInt
 from pyscf.mcpdft import pdft_veff, tfnal_derivs, _libxc, _dms, pdft_feff, pdft_eff
 from pyscf.mcpdft.otpd import get_ontop_pair_density
 from pyscf import __config__
+
+# TODO(ftMGGA): remove before requesting upstream review
+class FtMGGAPrototypeWarning (UserWarning):
+    '''Known problems of the fully-translated meta-GGA prototype'''
 
 FT_R0 = getattr(__config__, 'mcpdft_otfnal_ftransfnal_R0', 0.9)
 FT_R1 = getattr(__config__, 'mcpdft_otfnal_ftransfnal_R1', 1.15)
@@ -800,6 +805,17 @@ class ftransfnal (transfnal):
         rho'_t^a += zeta' * rho / 2
         rho'_t^b -= zeta' * rho / 2
 
+        and, for meta-GGAs,
+
+        tau_t^a += (rho * tau_zeta + sigma_rho,zeta / 4) / 2
+        tau_t^b -= (rho * tau_zeta + sigma_rho,zeta / 4) / 2
+
+        where tau_a = 1/8 (nabla_r^2 - nabla_s^2) a(r+s;r-s)|(s=0) and
+        zeta(r,s) = Z(4 Pi(r+s;r-s)/|rho(r+s,r-s)|^2
+                      + 2 [1 - rho(r+s) rho(r-s)/|rho(r+s,r-s)|^2])
+        for Z the usual one-variable function of R (see "get_zeta"). The
+        Laplacian row (if present) is translated as in "translated".
+
         And the functional form of "zeta" is changed (see "get_zeta")
 
         Args:
@@ -817,18 +833,78 @@ class ftransfnal (transfnal):
 
         # Spin density and first term of spin gradient in common with transfnal
         rho_avg = (rho[0,:,:] + rho[1,:,:]) / 2
+        is_mgga = rho.shape[1] > 4
         rho_ft, R, zeta = transfnal.get_rho_translated (self, Pi, rho,
-            _fn_deriv=1)
+            _fn_deriv=1+int(is_mgga))
 
         # Add propagation of chain rule through zeta
         w = (rho_avg[0] * zeta[1])[None,:] * R[1:4]
         rho_ft[0][1:4] += w
         rho_ft[1][1:4] -= w
 
-        # TODO(ftMGGA): add the tau_zeta terms using tau_Pi = Pi[-1]. Until
-        # then, tau is translated as in transfnal.
+        if is_mgga:
+            assert (Pi.shape[0] > 4), Pi.shape
+            w = self._get_tau_zeta_terms (Pi, rho_avg, R, zeta)
+            rho_ft[0][-1] += w
+            rho_ft[1][-1] -= w
+            # TODO(ftMGGA): decide what to do about negative translated tau
+            tau_ft = rho_ft[:,-1]
+            nneg = np.count_nonzero (tau_ft < 0)
+            if nneg:
+                warnings.warn (
+                    f"ftMGGA PROTOTYPE: {nneg} of {tau_ft.size} translated "
+                    f"spin kinetic energy densities are NEGATIVE (min "
+                    f"{tau_ft.min ():.3e}); what libxc does with them is "
+                    "unverified", FtMGGAPrototypeWarning, stacklevel=2)
 
         return rho_ft
+
+    def _get_tau_zeta_terms (self, Pi, rho_avg, R, zeta):
+        r''' Compute the terms of the fully-translated kinetic spin density
+        involving derivatives of zeta,
+
+        w = (rho * tau_zeta + sigma_rho,zeta / 4) / 2
+
+        to be added to the alpha and subtracted from the beta kinetic energy
+        density. With zeta = Z(R~) and R~ = R + 2(1-K), at s=0
+
+        tau_zeta = Z'(R) tau_R~ + Z''(R) sigma_RR / 8
+        tau_R~ = 4 tau_Pi / rho^2 - 2 sigma_rho,Pi / rho^3
+                 + (3R-2) sigma_rho,rho / (4 rho^2) + 2 (2-R) tau_rho / rho
+        sigma_rho,zeta = Z'(R) sigma_rho,R
+
+        Args:
+            Pi : ndarray of shape (5+, ngrids)
+                on-top pair density, its gradient, and (last row) tau_Pi
+            rho_avg : ndarray of shape (5+, ngrids)
+                (rho[0] + rho[1]) / 2 with tau in the last row
+            R : ndarray of shape (4, ngrids)
+                ratio and its gradient (see "get_ratio")
+            zeta : ndarray of shape (3, ngrids)
+                zeta and its first two derivatives wrt R (see "get_zeta")
+
+        Returns:
+            w : ndarray of shape (ngrids)
+        '''
+        w = np.zeros_like (rho_avg[0])
+        idx = (rho_avg[0] >= (1e-15 / 2)) & (zeta[1] != 0)
+        rho0 = 2 * rho_avg[0,idx]
+        drho = 2 * rho_avg[1:4,idx]
+        tau_rho = 2 * rho_avg[-1,idx]
+        R0, dR = R[0,idx], R[1:4,idx]
+        z1, z2 = zeta[1,idx], zeta[2,idx]
+        sigma_rr = (drho * drho).sum (0)
+        sigma_rP = (drho * Pi[1:4,idx]).sum (0)
+        sigma_rR = (drho * dR).sum (0)
+        sigma_RR = (dR * dR).sum (0)
+        tau_Rt = 4 * Pi[-1,idx] / rho0
+        tau_Rt -= 2 * sigma_rP / (rho0 * rho0)
+        tau_Rt += (3*R0 - 2) * sigma_rr / (4 * rho0)
+        tau_Rt += 2 * (2 - R0) * tau_rho
+        tau_Rt /= rho0
+        tau_zeta = z1 * tau_Rt + z2 * sigma_RR / 8
+        w[idx] = (rho0 * tau_zeta + z1 * sigma_rR / 4) / 2
+        return w
 
     def get_zeta (self, R, fn_deriv=1):
         r''' Compute the intermediate zeta used to compute the translated spin
@@ -948,10 +1024,11 @@ def _sanity_check_ftot(xc_code):
     '''
     xc_type = libxc.xc_type(xc_code)
     if xc_type == 'MGGA':
-        # TODO(ftMGGA): remove once tau translation is implemented
-        import warnings
-        warnings.warn ("fully-translated MGGA on-top functionals are "
-                       "under development; energies are NOT correct")
+        # TODO(ftMGGA): remove once the prototype is validated
+        warnings.warn ("fully-translated MGGA on-top functionals are a "
+                       "PROTOTYPE: smoothing of zeta(r,s) is unvalidated "
+                       "and potentials/gradients are not implemented; do "
+                       "NOT trust these energies", FtMGGAPrototypeWarning)
     elif xc_type not in ['LDA', 'GGA']:
         msg = f"fully-translated {xc_type} on-top functionals are not defined"
         raise NotImplementedError(msg)

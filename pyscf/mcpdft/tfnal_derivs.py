@@ -121,11 +121,15 @@ def eval_ot(otfnal, rho, Pi, dderiv=1, weights=None, _unpack_vot=True):
 
     # mGGA in libxc has special numerical problem with zero-valued densities in
     # one spin!
+    tau_fixed = None
     if nderiv == 5:
+        tau_fixed = np.zeros((2, rho_t.shape[-1]), dtype=bool)
         idx = (rho_t[0, 4] > 1e-15) & (rho_t[1, 4] < 1e-15)
         rho_t[1, 4, idx] = 1e-15
+        tau_fixed[1] = idx
         idx = (rho_t[0, 4] < 1e-15) & (rho_t[1, 4] > 1e-15)
         rho_t[0, 4, idx] = 1e-15
+        tau_fixed[0] = idx
 
     rho_tot = rho.sum(0)
 
@@ -167,6 +171,14 @@ def eval_ot(otfnal, rho, Pi, dderiv=1, weights=None, _unpack_vot=True):
 
             # Here is the tau term
             vxc = vxc + list(xc_grid[1][3].T)
+
+            if getattr(otfnal, '_libxc_mgga_chain_rule', False):
+                vxc, ncap = _libxc_mgga_chain_rule(rho_t, vxc,
+                                                    tau_fixed=tau_fixed)
+                if ncap:
+                    logger.debug(otfnal, 'MC-PDFT: libxc capped sigma_ss at '
+                                 '%d of %d (grid point, spin) pairs', ncap,
+                                 2 * rho_t.shape[-1])
 
         vot = otfnal.jT_op(vxc, rho, Pi)
         if _unpack_vot: vot = _unpack_sigma_vector(vot,
@@ -211,6 +223,14 @@ def _unpack_sigma_vector(packed, deriv1=None, deriv2=None):
     #   J[1,nabla rhob] = nabla rhoa
     #   J[2,nabla rhoa] = 0
     #   J[2,nabla rhob] = 2 * nabla rhob
+    if len(packed) == 7:
+        # ftMGGA: (rho, Pi, |rho'|^2, rho'.Pi', |Pi'|^2, tau, tau_Pi)
+        assert (deriv1 is not None) and (deriv2 is not None)
+        unp1, unp2 = _unpack_sigma_vector(packed[:5], deriv1=deriv1[:3],
+                                          deriv2=deriv2[:3])
+        unp1 = np.append(unp1, np.asarray(packed[5])[None, :], axis=0)
+        unp2 = np.append(unp2, np.asarray(packed[6])[None, :], axis=0)
+        return unp1, unp2
     if len(packed) > 5:
         raise RuntimeError(f"{len(packed)} {[p.shape for p in packed[:5]]}")
     ncol1 = 1
@@ -604,6 +624,221 @@ def _ftGGA_jT_op(x, rho, Pi, R, zeta):
     jTx = _ftGGA_jT_op_R2Pi(x, rho, R, srr, srP, sPP)
 
     return jTx
+
+
+def _get_tau_Rt(rho, Pi, R, srr=None, srP=None):
+    r''' tau_R~, where R~(r,s) = R(r,s) + 2[1 - K(r,s)] is the two-variable
+    on-top ratio whose 1-variable smoothing defines zeta(r,s) in ftMGGAs
+    and tau_a = 1/8 (nabla_r^2 - nabla_s^2) a(r+s;r-s)|(s=0):
+
+    tau_R~ = 4 tau_Pi / rho^2 - 2 sigma_rho,Pi / rho^3
+             + (3R-2) sigma_rho,rho / (4 rho^2) + 2 (2-R) tau_rho / rho
+
+    Args:
+        rho : ndarray of shape (5,ngrids)
+            total density, its gradient, and tau
+        Pi : ndarray of shape (5,ngrids)
+            on-top pair density, its gradient, and tau_Pi
+        R : ndarray of shape (*,ngrids)
+            on-top ratio (only R[0] is used)
+
+    Returns:
+        tau_Rt : ndarray of shape (ngrids)
+            zero wherever rho < 1e-15
+    '''
+    if srr is None: srr = (rho[1:4] * rho[1:4]).sum(0)
+    if srP is None: srP = (rho[1:4] * Pi[1:4]).sum(0)
+    if R.ndim > 1: R = R[0]
+    tau_Rt = np.zeros_like(rho[0])
+    idx = rho[0] > 1e-15
+    r = rho[0, idx]
+    R = R[idx]
+    t = 4 * Pi[4, idx] / r
+    t -= 2 * srP[idx] / (r * r)
+    t += (3 * R - 2) * srr[idx] / (4 * r)
+    t += 2 * (2 - R) * rho[4, idx]
+    tau_Rt[idx] = t / r
+    return tau_Rt
+
+
+def _ftMGGA_jT_op_m2z(x, rho, zeta, tau_zeta):
+    # cs -> rho,zeta step of _ftMGGA_jT_op below, for the kinetic rows only
+    # x : (tau_rho, tau_m) in (rho, m) basis
+    # tau_m = zeta tau_rho + rho tau_zeta + sigma_rho,zeta / 4
+    # returns: (rho, zeta, srr, srz, szz, tau_rho, tau_zeta)
+    xc, xm = x
+    ngrid = xc.shape[-1]
+    jTx = np.zeros((7, ngrid), dtype=xc.dtype)
+    jTx[0] = xm * tau_zeta
+    jTx[1] = xm * rho[4]
+    jTx[3] = xm / 4
+    jTx[5] = xc + zeta[0] * xm
+    jTx[6] = xm * rho[0]
+    return jTx
+
+
+def _ftMGGA_jT_op_z2R(x, zeta, srR, sRR, tau_Rt):
+    # rho,zeta -> rho,R~ step of _ftMGGA_jT_op below. Only the terms which
+    # are not already in _ftGGA_jT_op_z2R; i.e., x[2] = x[4] = 0
+    # zeta = Z(R), srz = Z' srR, tau_zeta = Z' tau_R~ + Z'' sRR / 8
+    jTx = np.zeros_like(x)
+    jTx[0] = x[0]
+    jTx[1] = (x[1] * zeta[1] + x[3] * srR * zeta[2]
+              + x[6] * (zeta[2] * tau_Rt + zeta[3] * sRR / 8))
+    jTx[3] = x[3] * zeta[1]
+    jTx[4] = x[6] * zeta[2] / 8
+    jTx[5] = x[5]
+    jTx[6] = x[6] * zeta[1]
+    return jTx
+
+
+def _ftMGGA_jT_op_R2Pi(x, rho, Pi, R, srr, srP, sPP):
+    # rho,R~ -> rho,Pi step of _ftMGGA_jT_op below
+    # The first five rows are the same as in ftGGAs
+    if R.ndim > 1: R = R[0]
+    jTx = np.zeros_like(x)
+    jTx[:5] = _ftGGA_jT_op_R2Pi(x[:5], rho[0], R, srr, srP, sPP)
+    jTx[5] = x[5]
+    idx = rho[0] > 1e-15
+    r = rho[0, idx]
+    R = R[idx]
+    t = x[6, idx]
+    ri = 1 / r
+    jTx[0, idx] += t * ri * ri * (-8 * Pi[4, idx] * ri + 6 * srP[idx] * ri * ri
+                                  + (1 - 3 * R) * srr[idx] * ri
+                                  + (6 * R - 4) * rho[4, idx])
+    jTx[1, idx] += t * ri * ri * ri * (3 * srr[idx] * ri - 8 * rho[4, idx])
+    jTx[2, idx] += t * ri * ri * (0.75 * R - 0.5)
+    jTx[3, idx] -= 2 * t * ri * ri * ri
+    jTx[5, idx] += t * (4 - 2 * R) * ri
+    jTx[6, idx] = 4 * t * ri * ri
+    return jTx
+
+
+def _ftMGGA_jT_op(x, rho, Pi, R, zeta):
+    # On a grid, evaluate the contribution to the matrix-vector product
+    # of the transpose of the Jacobian
+    #     d(ttau?)                         [fictitious kinetic densities]
+    # J = __________________________________
+    #     d(rho,Pi,|rho'|^2,rho'.Pi',|Pi'|^2,tau,tau_Pi) [real densities]
+    # with a vector x_(ttau?), for fully-translated meta-GGAs, where
+    #   ttau? = (tau +- tau_m~) / 2
+    #   tau_m~ = zeta tau + rho tau_zeta + sigma_rho,zeta / 4
+    # (see ftransfnal.get_rho_translated). The variable lists of the
+    # intermediate steps are
+    #   (rho, m, srr, srm, smm, tau, tau_m) ->
+    #   (rho, zeta, srr, srz, szz, tau, tau_zeta) ->
+    #   (rho, R~, srr, srR~, sR~R~, tau, tau_R~) ->
+    #   (rho, Pi, srr, srP, sPP, tau, tau_Pi)
+    # Args:
+    #   x : sequence of 7 ndarrays of shape (ngrids)
+    #       (vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a, vtau_b)
+    #       only the last two are used
+    #   rho : ndarray of shape (5, ngrids): rho, rho', tau
+    #   Pi : ndarray of shape (5, ngrids): Pi, Pi', tau_Pi
+    #   R : ndarray of shape (4, ngrids): R and R'
+    #   zeta : ndarray of shape (4, ngrids): zeta, dzeta/dR, ...
+    # Returns: ndarray of shape (7, ngrids)
+
+    # ab -> cs step
+    xc = (x[5] + x[6]) / 2.0
+    xm = (x[5] - x[6]) / 2.0
+
+    # Intermediates
+    srr = (rho[1:4] * rho[1:4]).sum(0)
+    srP = (rho[1:4] * Pi[1:4]).sum(0)
+    sPP = (Pi[1:4] * Pi[1:4]).sum(0)
+    srR = (rho[1:4] * R[1:4]).sum(0)
+    sRR = (R[1:4] * R[1:4]).sum(0)
+    tau_Rt = _get_tau_Rt(rho, Pi, R, srr=srr, srP=srP)
+    tau_zeta = zeta[1] * tau_Rt + zeta[2] * sRR / 8
+
+    # cs -> rho,zeta step
+    jTx = _ftMGGA_jT_op_m2z((xc, xm), rho, zeta, tau_zeta)
+
+    # rho,zeta -> rho,R~ step
+    jTx = _ftMGGA_jT_op_z2R(jTx, zeta, srR, sRR, tau_Rt)
+
+    # rho,R~ -> rho,Pi step
+    jTx = _ftMGGA_jT_op_R2Pi(jTx, rho, Pi, R, srr, srP, sPP)
+
+    return jTx
+
+
+def _libxc_mgga_chain_rule(rho_t, vxc, tau_thresh=1e-20, tau_fixed=None,
+                           cap_tol=1e-6):
+    r''' Make the first derivatives of a spin-polarized meta-GGA returned by
+    libxc consistent with the energy that libxc actually returns.
+
+    Before evaluating a meta-GGA, libxc (>= 5) replaces its inputs by
+        tau_s -> max (tau_s, tau_threshold)
+        sigma_ss -> min (sigma_ss, 8 rho_s tau_s)
+        sigma_ab -> clip (sigma_ab, -(sigma_aa+sigma_bb)/2, (sigma_aa+sigma_bb)/2)
+    but returns the derivatives with respect to the replaced variables at
+    the replaced point, which are not the derivatives of the energy
+    wherever a replacement was active. This never happens for physical
+    densities, but it does for fully-translated ones. This function
+    applies the chain rule through the replacements, in place.
+
+    Spin densities built from one orbital lie exactly on the boundary
+    sigma_ss = 8 rho_s tau_s, where the replaced function has a kink, and
+    whether libxc applies the cap there is decided by roundoff error. To
+    keep the potential continuous in that case, the chain rule is only
+    applied if sigma_ss > (1 + cap_tol) 8 rho_s tau_s; otherwise the libxc
+    derivative (i.e., the one-sided derivative from the uncapped side) is
+    kept.
+
+    Args:
+        rho_t : ndarray of shape (2,5,ngrids)
+            the (translated) spin densities passed to libxc
+        vxc : list of 7 ndarrays of shape (ngrids)
+            (vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a,
+            vtau_b) from libxc; modified in place
+
+    Kwargs:
+        tau_fixed : ndarray of shape (2,ngrids) and dtype bool
+            where rho_t[s,4] was replaced by a constant before calling
+            libxc (see eval_ot), so that its derivative is zero
+
+    Returns:
+        vxc : list of 7 ndarrays of shape (ngrids)
+        ncap : integer
+            number of (grid point, spin) pairs at which sigma_ss was capped
+    '''
+    rho_s = rho_t[:, 0]
+    sigma = [(rho_t[0, 1:4] * rho_t[0, 1:4]).sum(0),
+             (rho_t[0, 1:4] * rho_t[1, 1:4]).sum(0),
+             (rho_t[1, 1:4] * rho_t[1, 1:4]).sum(0)]
+    tau_s = np.maximum(rho_t[:, 4], tau_thresh)
+    sigma_t = [None, None, None]
+    sigma_t[0] = np.minimum(sigma[0], 8 * rho_s[0] * tau_s[0])
+    sigma_t[2] = np.minimum(sigma[2], 8 * rho_s[1] * tau_s[1])
+    vsig = [vxc[2].copy(), vxc[3].copy(), vxc[4].copy()]
+    # sigma_ab clip
+    s_ave = (sigma_t[0] + sigma_t[2]) / 2
+    idx = np.abs(sigma[1]) > s_ave
+    sgn = np.sign(sigma[1][idx])
+    vsig[0][idx] += sgn * vsig[1][idx] / 2
+    vsig[2][idx] += sgn * vsig[1][idx] / 2
+    vsig[1][idx] = 0
+    vxc[3] = vsig[1]
+    # sigma_ss caps and tau floors
+    ncap = 0
+    for s in range(2):
+        v = vsig[2 * s]
+        vtau = vxc[5 + s].copy()
+        vrho = vxc[s].copy()
+        idx = sigma[2 * s] > (1 + cap_tol) * 8 * rho_s[s] * tau_s[s]
+        ncap += np.count_nonzero(idx)
+        vrho[idx] += 8 * tau_s[s, idx] * v[idx]
+        vtau[idx] += 8 * rho_s[s, idx] * v[idx]
+        v[idx] = 0
+        vtau[rho_t[s, 4] < tau_thresh] = 0
+        if tau_fixed is not None: vtau[tau_fixed[s]] = 0
+        vxc[s] = vrho
+        vxc[2 * (s + 1)] = v
+        vxc[5 + s] = vtau
+    return vxc, ncap
 
 
 def _gentLDA_d_jT_op(x, rho, Pi, R, zeta):

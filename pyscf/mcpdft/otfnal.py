@@ -970,6 +970,8 @@ class ftransfnal (transfnal):
             derivatives. The potential must be spin-symmetric in
             pair-density functional theory.
         '''
+        if self.dens_deriv > 1:
+            return self._jT_op_mgga (x, rho, Pi)
         ntc = 2 + int(self.dens_deriv>0)
         ncol = 2 + 3*int(self.dens_deriv>0)
         ngrid = rho.shape[-1]
@@ -981,6 +983,25 @@ class ftransfnal (transfnal):
         if self.dens_deriv > 0:
             jTx[:] += tfnal_derivs._ftGGA_jT_op (x, rho, Pi, R, zeta)
         return jTx
+
+    def _jT_op_mgga (self, x, rho, Pi):
+        ''' jT_op for fully-translated meta-GGAs. Returns 7 rows in the basis
+        (rho, Pi, |rho'|^2, rho'.Pi', |Pi'|^2, tau, tau_Pi) '''
+        ngrid = rho.shape[-1]
+        jTx = np.zeros ((7,ngrid), dtype=x[0].dtype)
+        rho = rho.sum (0)
+        assert (rho.shape[0] == 5), rho.shape
+        assert (Pi.shape[0] == 5), Pi.shape
+        R = self.get_ratio (Pi[0:4,:], rho[0:4,:]/2)
+        zeta = self.get_zeta (R[0], fn_deriv=3)
+        jTx[:2] = tfnal_derivs._gentLDA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:3] += tfnal_derivs._tGGA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:5] += tfnal_derivs._ftGGA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:] += tfnal_derivs._ftMGGA_jT_op (x, rho, Pi, R, zeta)
+        return jTx
+
+    # See tfnal_derivs._libxc_mgga_chain_rule
+    _libxc_mgga_chain_rule = True
 
     def d_jT_op (self, x, rho, Pi, **kwargs):
         r''' Evaluate the x.(nabla j) contribution to the second density
@@ -1024,11 +1045,17 @@ def _sanity_check_ftot(xc_code):
     '''
     xc_type = libxc.xc_type(xc_code)
     if xc_type == 'MGGA':
+        if libxc.needs_laplacian (xc_code):
+            raise NotImplementedError (
+                "fully-translated meta-GGA on-top functionals that depend "
+                "on the Laplacian of the density")
         # TODO(ftMGGA): remove once the prototype is validated
         warnings.warn ("fully-translated MGGA on-top functionals are a "
-                       "PROTOTYPE: smoothing of zeta(r,s) is unvalidated "
-                       "and potentials/gradients are not implemented; do "
-                       "NOT trust these energies", FtMGGAPrototypeWarning)
+                       "PROTOTYPE: smoothing of zeta(r,s) is unvalidated, "
+                       "the treatment of negative translated tau is "
+                       "undecided, and second derivatives (feff, nuclear "
+                       "gradients) are not implemented; do NOT trust these "
+                       "energies", FtMGGAPrototypeWarning)
     elif xc_type not in ['LDA', 'GGA']:
         msg = f"fully-translated {xc_type} on-top functionals are not defined"
         raise NotImplementedError(msg)

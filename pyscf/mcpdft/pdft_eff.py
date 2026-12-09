@@ -35,6 +35,12 @@ class _ERIS:
     permutation symmetry, so j_pc = k_pc and ppaa = papa.transpose
     (0,2,1,3). The mcscf _ERIS is currently undocumented so I won't
     spend more time documenting this for now.
+
+    Exception: if the kernel (vPi) has a fifth row, it is the derivative
+    with respect to the "kinetic" pair density tau_Pi of fully-translated
+    meta-GGAs, which breaks (pq|rs) = (ps|rq) (see get_eff_2body_kl). In
+    that case ppaa, k_pc, and the exchange-like parts of vhf_c are
+    computed explicitly.
     '''
 
     def __init__(self, mol, mo_coeff, ncore, ncas, method='incore',
@@ -51,6 +57,9 @@ class _ERIS:
         self.jk_pc = jk_pc
         self.verbose = verbose
         self.stdout = stdout
+        self._asym = False
+        self._ppaa_corr = None
+        self._k_pc_corr = np.zeros((self.nmo, ncore), dtype=mo_coeff.dtype)
         if method == 'incore':
             self.papa = np.zeros((self.nmo, ncas, self.nmo, ncas),
                                  dtype=mo_coeff.dtype)
@@ -74,7 +83,7 @@ class _ERIS:
         ncore, ncas = self.ncore, self.ncas
         nocc = ncore + ncas
 
-        vrho_c = _contract_eff_rho(eff_Pi, rho_c)
+        vrho_c = _contract_eff_rho_jk(eff_Pi, rho_c)
         self.vhf_c += mo_coeff.conjugate().T @ ot.get_eff_1body(ao,
                                                              weight, vrho_c, non0tab=non0tab, shls_slice=shls_slice,
                                                              ao_loc=ao_loc,
@@ -86,7 +95,7 @@ class _ERIS:
             # ppaa and papa. This is harmless to the CI problem because the
             # elements in the active space and core-core sector are ignored
             # below.
-            eff_rho_a = _contract_eff_rho(eff_Pi, rho_a)
+            eff_rho_a = _contract_eff_rho_jk(eff_Pi, rho_a)
             vhf_a = get_eff_1body(ot, ao, weight, eff_rho_a, non0tab=non0tab,
                                   shls_slice=shls_slice, ao_loc=ao_loc, hermi=1)
             vhf_a = mo_coeff.conjugate().T @ vhf_a @ mo_coeff
@@ -103,9 +112,10 @@ class _ERIS:
         mo_coeff = self.mo_coeff
         ncore, ncas = self.ncore, self.ncas
         nocc = ncore + ncas
-        nderiv = eff_Pi.shape[0]
+        nderiv = min(eff_Pi.shape[0], 4)
         mo_cas = _grid_ao2mo(self.mol, ao[:nderiv], mo_coeff[:, ncore:nocc],
                              non0tab)
+        if eff_Pi.shape[0] > 4: self._asym = True
         if self.aaaa_only:
             aaaa = ot.get_eff_2body([mo_cas, mo_cas, mo_cas,
                                       mo_cas], weight, eff_Pi, aosym='s1')
@@ -123,6 +133,14 @@ class _ERIS:
             papa = np.tensordot(mo_coeff.T, papa, axes=1)
             self.papa += np.tensordot(mo_coeff.T, papa,
                                       axes=((1), (2))).transpose(1, 2, 0, 3)
+            if eff_Pi.shape[0] > 4:
+                # ppaa = papa.transpose (0,2,1,3) + ppaa_corr
+                if self._ppaa_corr is None:
+                    self._ppaa_corr = np.zeros((self.nmo, self.nmo, ncas,
+                        ncas), dtype=self.papa.dtype)
+                mo = _grid_ao2mo(self.mol, ao[:4], mo_coeff, non0tab)
+                self._ppaa_corr += _get_ppaa_tau_corr(mo, mo_cas, weight,
+                                                      eff_Pi[4])
 
     def _ftpt_ppaa_incore(self):
         nao, ncas = self.nao, self.ncas
@@ -136,12 +154,24 @@ class _ERIS:
                          non0tab, shls_slice, ao_loc):
         mo_coeff = self.mo_coeff
         ncore = self.ncore
-        nderiv = vPi.shape[0]
+        nderiv = min(vPi.shape[0], 4)
         if self.jk_pc:
-            mo = _square_ao(_grid_ao2mo(self.mol, ao[:nderiv], mo_coeff,
-                                        non0tab))
+            mo1 = _grid_ao2mo(self.mol, ao[:nderiv], mo_coeff, non0tab)
+            mo = _square_ao(mo1)
             mo_core = mo[:, :, :ncore]
             self.j_pc += ot.get_eff_1body([mo, mo_core], weight, vPi)
+            if vPi.shape[0] > 4:
+                self._asym = True
+                # k_pc - j_pc = 1/2 int vtau_Pi |p nabla i - i nabla p|^2
+                w = 0.5 * weight * vPi[4]
+                s2 = mo1[0] * mo1[0]
+                g2 = (mo1[1:4] * mo1[1:4]).sum(0)
+                kc = lib.dot((g2 * w[:, None]).T, s2[:, :ncore])
+                kc += lib.dot((s2 * w[:, None]).T, g2[:, :ncore])
+                for x in range(1, 4):
+                    pg = mo1[0] * mo1[x]
+                    kc -= 2 * lib.dot((pg * w[:, None]).T, pg[:, :ncore])
+                self._k_pc_corr += kc
 
     def _ftpt_j_pc(self):
         return self.nao + self.ncore + self.ncas + 1
@@ -161,11 +191,87 @@ class _ERIS:
 
     def _finalize(self):
         if self.method == 'incore':
-            self.ppaa = np.ascontiguousarray(self.papa.transpose(0, 2, 1, 3))
-            self.k_pc = self.j_pc.copy()
+            if self._asym and (self.paaa_only or self.aaaa_only):
+                # In these cases papa and ppaa are both evaluated only where
+                # three of their indices are active, and in that range
+                # papa[p,u,q,v] = v(pu|qv) = paaa[p,u,q,v] implies
+                # ppaa[p,q,u,v] = v(pq|uv) = papa[p,q,u,v] for q active
+                ncore, ncas = self.ncore, self.ncas
+                nocc = ncore + ncas
+                self.ppaa = np.zeros_like(self.papa.transpose(0, 2, 1, 3))
+                papa = self.papa
+                self.ppaa[:, ncore:nocc] = papa[:, :, ncore:nocc, :]
+                self.ppaa[ncore:nocc, :] = papa[:, :, ncore:nocc, :].transpose(
+                    1, 0, 2, 3)
+            else:
+                self.ppaa = np.ascontiguousarray(self.papa.transpose(0, 2, 1, 3))
+                if self._ppaa_corr is not None:
+                    self.ppaa += self._ppaa_corr
         else:
             raise NotImplementedError(f"method={self.method} for pdft_eff2")
-        self.k_pc = self.j_pc.copy()
+        self.k_pc = self.j_pc + self._k_pc_corr
+
+
+def _contract_eff_rho_jk(eff, rho):
+    """ Make the 1-body kernel corresponding to vj - vk/2 for the density
+    rho, i.e., sum_rs (v_pqrs - v_psrq/2) D_rs. If eff has 4 or fewer rows,
+    k = j and this is the same as _contract_eff_rho. If eff has 5 rows
+    (fully-translated meta-GGAs), the tau_Pi row contributes (see
+    get_eff_2body_kl)
+
+    1/2 v_tau (3/4 rho' . nabla(p q) - 1/2 rho nabla p . nabla q - tau p q)
+
+    so rho must contain (rho, rho', tau). The output has 5 rows in the
+    format of get_eff_1body.
+    """
+    if eff.shape[0] <= 4:
+        return _contract_eff_rho(eff, rho)
+    assert rho.shape[0] == 5, rho.shape
+    vtau = eff[4]
+    eff_rho = np.zeros((5, eff.shape[-1]), dtype=eff.dtype)
+    eff_rho[:4] = _contract_eff_rho(eff[:4], rho[:4])
+    eff_rho[0] -= 0.5 * vtau * rho[4]
+    eff_rho[1:4] += 0.375 * vtau * rho[1:4]
+    eff_rho[4] = -0.5 * vtau * rho[0]
+    return eff_rho
+
+
+def _get_ppaa_tau_corr(mo, mo_cas, weight, vtau):
+    """ The difference ppaa - papa.transpose (0,2,1,3) for the tau_Pi part
+    of the 2-body effective integrals of fully-translated meta-GGAs:
+
+    1/2 int vtau [nabla(p q) . nabla(u v) - nabla(p u) . nabla(q v)]
+    = 1/2 int vtau [(nabla p . nabla u) q v + p u (nabla q . nabla v)
+                    - (nabla p . nabla q) u v - p q (nabla u . nabla v)]
+
+    Args:
+        mo : ndarray of shape (4, ngrids, nmo)
+        mo_cas : ndarray of shape (4, ngrids, ncas)
+        weight : ndarray of shape (ngrids)
+        vtau : ndarray of shape (ngrids)
+
+    Returns:
+        ndarray of shape (nmo, nmo, ncas, ncas)
+    """
+    nmo = mo.shape[-1]
+    ncas = mo_cas.shape[-1]
+    w = 0.5 * weight * vtau
+    out = np.zeros((nmo, nmo, ncas, ncas), dtype=mo.dtype)
+    a0 = mo_cas[0]
+    gg = (mo_cas[1:4, :, :, None] * mo_cas[1:4, :, None, :]).sum(0)
+    for u in range(ncas):
+        for v in range(ncas):
+            # (nabla p . nabla u) q v + p u (nabla q . nabla v)
+            m = sum(lib.dot((mo[x] * (w * mo_cas[x, :, u])[:, None]).T,
+                            mo[0] * a0[:, v][:, None]) for x in range(1, 4))
+            m += sum(lib.dot((mo[0] * (w * a0[:, u])[:, None]).T,
+                             mo[x] * mo_cas[x, :, v][:, None]) for x in range(1, 4))
+            # - (nabla p . nabla q) u v - p q (nabla u . nabla v)
+            m -= sum(lib.dot((mo[x] * (w * a0[:, u] * a0[:, v])[:, None]).T,
+                             mo[x]) for x in range(1, 4))
+            m -= lib.dot((mo[0] * (w * gg[:, u, v])[:, None]).T, mo[0])
+            out[:, :, u, v] = m
+    return out
 
 
 def _contract_eff_rho(eff, rho, add_eff_rho=None):
@@ -320,13 +426,47 @@ def get_eff_2body(otfnal, ao, weight, kern, aosym='s4', eff_ao=None):
 
 
 def get_eff_2body_kl(ot, ao_k, ao_l, weight, kern, symm=False):
+    r''' If kern has 5 rows, the last is the derivative with respect to the
+    "kinetic" pair density tau_Pi (fully-translated meta-GGAs; see
+    otpd.get_ontop_pair_density), which contributes
+
+    v_ijkl += 1/2 int vtau_Pi nabla(i j) . nabla(k l)
+
+    to the 2-body effective integrals. This term breaks the (ij|kl) = (il|kj)
+    permutation symmetry, but keeps the 8-fold symmetry of ordinary ERIs.
+    '''
     kern = kern.copy()
     kern *= weight[None, :]
 
     # Flatten deriv and grid so I can tensordot it all at once
     # Index symmetry can be built into _contract_ao1_ao2
-    kern_ao = _contract_kern_ao(kern, ao_l)
+    kern_ao = _contract_kern_ao(kern[:4], ao_l)
     eff_ao = _contract_ao_eff_ao(ao_k, kern_ao, symm=symm)
+    if kern.shape[0] > 4:
+        _add_tau_Pi_eff_ao_(eff_ao, ao_k, ao_l, kern[4], symm=symm)
+    if kern.shape[0] > 5:
+        raise NotImplementedError("Laplacian of the on-top pair density")
+    return eff_ao
+
+
+def _add_tau_Pi_eff_ao_(eff_ao, ao_k, ao_l, vtau, symm=False):
+    ''' Add 1/2 vtau_Pi nabla (k l) to rows 1:4 of eff_ao (see
+    get_eff_2body_kl), which are contracted with nabla (i j) in
+    get_eff_2body. vtau must already include the integration weights. '''
+    ak = ao_k.transpose(0, 2, 1)[:4]
+    al = ao_l.transpose(0, 2, 1)[:4]
+    if symm:
+        ix_p, ix_q = np.tril_indices(ak.shape[1])
+        ak = ak[:, ix_p]
+        al = al[:, ix_q]
+        view = eff_ao.transpose(0, 2, 1)
+    else:
+        ak = np.expand_dims(ak, -2)
+        al = np.expand_dims(al, -3)
+        view = eff_ao.transpose(0, 3, 2, 1)
+    vtau = 0.5 * vtau
+    for x in range(1, 4):
+        view[x] += vtau * (ak[x] * al[0] + ak[0] * al[x])
     return eff_ao
 
 def _dot_ao_mo(mol, ao, mo, non0tab=None, shls_slice=None, ao_loc=None,

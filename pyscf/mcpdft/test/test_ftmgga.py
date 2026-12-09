@@ -170,6 +170,39 @@ class KnownValues(unittest.TestCase):
                 with self.subTest(spin=s, row=row):
                     self.assertLess(np.abs(num - ana).max(), 1e-5)
 
+    def test_tau_floor_chain_rule(self):
+        rng = np.random.default_rng(3)
+        ngrid = 200
+        rho_t = np.empty((2, 5, ngrid))
+        rho_t[:, 0] = rng.uniform(0.05, 0.5, (2, ngrid))
+        rho_t[:, 1:4] = rng.uniform(-0.3, 0.3, (2, 3, ngrid))
+        sigma = (rho_t[:, 1:4] ** 2).sum(1)
+        rho_t[:, 4] = rng.uniform(-0.5, 2, (2, ngrid)) * sigma / (8 * rho_t[:, 0])
+        def energy(r):
+            r = tfnal_derivs._apply_tau_floor(r, 'vW')[0]
+            exc = dft.libxc.eval_xc('M06L', (r[0], r[1]), spin=1, deriv=0)[0]
+            return exc * r[:, 0].sum(0)
+        r_fl, floored = tfnal_derivs._apply_tau_floor(rho_t, 'vW')
+        self.assertGreater(np.count_nonzero(floored), 100)
+        vxc = dft.libxc.eval_xc('M06L', (r_fl[0], r_fl[1]), spin=1, deriv=1)[1]
+        vxc = list(vxc[0].T) + list(vxc[1].T) + list(vxc[3].T)
+        vxc = tfnal_derivs._libxc_mgga_chain_rule(r_fl, vxc)[0]
+        vxc = tfnal_derivs._tau_floor_chain_rule(r_fl, vxc, floored)
+        for s in range(2):
+            for row in (0, 1, 4):
+                h = 1e-6
+                r1, r2 = rho_t.copy(), rho_t.copy()
+                r1[s, row] += h
+                r2[s, row] -= h
+                num = (energy(r1) - energy(r2)) / (2 * h)
+                if row == 0: ana = vxc[s]
+                elif row == 4: ana = vxc[5 + s]
+                else:
+                    ana = (2 * vxc[2 * (s + 1)] * rho_t[s, row]
+                           + vxc[3] * rho_t[1 - s, row])
+                with self.subTest(spin=s, row=row):
+                    self.assertLess(np.abs(num - ana).max(), 1e-5)
+
     def test_eff_2body_symmetry(self):
         for fnal, asym in (('tM06L', False), ('ftM06L', True)):
             mc = mcpdft.CASSCF(lih, fnal, 2, 2, grids_level=1).run()

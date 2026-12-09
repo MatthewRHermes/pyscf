@@ -121,7 +121,9 @@ def eval_ot(otfnal, rho, Pi, dderiv=1, weights=None, _unpack_vot=True):
 
     # mGGA in libxc has special numerical problem with zero-valued densities in
     # one spin!
-    tau_fixed = None
+    tau_fixed = tau_floored = None
+    if nderiv == 5 and getattr(otfnal, 'tau_floor', None) is not None:
+        rho_t, tau_floored = _apply_tau_floor(rho_t, otfnal.tau_floor)
     if nderiv == 5:
         tau_fixed = np.zeros((2, rho_t.shape[-1]), dtype=bool)
         idx = (rho_t[0, 4] > 1e-15) & (rho_t[1, 4] < 1e-15)
@@ -179,6 +181,8 @@ def eval_ot(otfnal, rho, Pi, dderiv=1, weights=None, _unpack_vot=True):
                     logger.debug(otfnal, 'MC-PDFT: libxc capped sigma_ss at '
                                  '%d of %d (grid point, spin) pairs', ncap,
                                  2 * rho_t.shape[-1])
+            if tau_floored is not None:
+                vxc = _tau_floor_chain_rule(rho_t, vxc, tau_floored)
 
         vot = otfnal.jT_op(vxc, rho, Pi)
         if _unpack_vot: vot = _unpack_sigma_vector(vot,
@@ -839,6 +843,59 @@ def _libxc_mgga_chain_rule(rho_t, vxc, tau_thresh=1e-20, tau_fixed=None,
         vxc[2 * (s + 1)] = v
         vxc[5 + s] = vtau
     return vxc, ncap
+
+
+def _apply_tau_floor(rho_t, tau_floor, tol=1e-6):
+    r''' Raise the translated kinetic energy densities to a lower bound.
+    Currently the only option is tau_floor = 'vW', the von Weizsaecker
+    bound
+
+    tau_s >= sigma_ss / (8 rho_s),
+
+    which is exact for real spin densities but is violated, sometimes by
+    orders of magnitude, by fully-translated ones. Spin densities built
+    from one orbital sit exactly on the bound, so to keep the potential
+    from depending on roundoff error there, the floor is applied only if
+    tau_s < (1 - tol) sigma_ss / (8 rho_s).
+
+    Returns:
+        rho_t : ndarray of shape (2,5,ngrids)
+            copy of input with tau rows raised
+        floored : ndarray of shape (2,ngrids) and dtype bool
+            where the floor was applied
+    '''
+    if tau_floor.lower() != 'vw':
+        raise NotImplementedError(f"tau_floor = {tau_floor}")
+    rho_t = rho_t.copy()
+    floored = np.zeros((2, rho_t.shape[-1]), dtype=bool)
+    for s in range(2):
+        idx = rho_t[s, 0] > 1e-15
+        sigma = (rho_t[s, 1:4][:, idx] * rho_t[s, 1:4][:, idx]).sum(0)
+        tau_w = sigma / (8 * rho_t[s, 0, idx])
+        fl = rho_t[s, 4, idx] < (1 - tol) * tau_w
+        floored[s, idx] = fl
+        tau = rho_t[s, 4, idx]
+        tau[fl] = tau_w[fl]
+        rho_t[s, 4, idx] = tau
+    return rho_t, floored
+
+
+def _tau_floor_chain_rule(rho_t, vxc, floored):
+    ''' Chain rule through _apply_tau_floor (vW): where tau_s was replaced
+    by sigma_ss / (8 rho_s), move vtau_s onto vrho_s and vsigma_ss. Modifies
+    vxc in place and returns it. '''
+    for s in range(2):
+        idx = floored[s]
+        vtau = vxc[5 + s].copy()
+        vrho = vxc[s].copy()
+        vsig = vxc[2 * (s + 1)].copy()
+        r = rho_t[s, 0, idx]
+        sigma = (rho_t[s, 1:4][:, idx] * rho_t[s, 1:4][:, idx]).sum(0)
+        vsig[idx] += vtau[idx] / (8 * r)
+        vrho[idx] -= vtau[idx] * sigma / (8 * r * r)
+        vtau[idx] = 0
+        vxc[s], vxc[2 * (s + 1)], vxc[5 + s] = vrho, vsig, vtau
+    return vxc
 
 
 def _gentLDA_d_jT_op(x, rho, Pi, R, zeta):

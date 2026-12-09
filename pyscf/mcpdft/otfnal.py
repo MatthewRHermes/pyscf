@@ -1003,6 +1003,11 @@ class ftransfnal (transfnal):
     # See tfnal_derivs._libxc_mgga_chain_rule
     _libxc_mgga_chain_rule = True
 
+    # TODO(ftMGGA): decide. None: pass the translated tau to libxc as is
+    # (libxc then caps sigma_ss at 8 rho_s tau_s). 'vW': first raise tau_s to
+    # sigma_ss / (8 rho_s). See tfnal_derivs._apply_tau_floor.
+    tau_floor = None
+
     def d_jT_op (self, x, rho, Pi, **kwargs):
         r''' Evaluate the x.(nabla j) contribution to the second density
         derivatives of the on-top energy in terms of the untranslated

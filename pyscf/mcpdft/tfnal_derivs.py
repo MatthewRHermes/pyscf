@@ -778,11 +778,13 @@ def _libxc_mgga_chain_rule(rho_t, vxc, tau_thresh=1e-20, tau_fixed=None,
         tau_s -> max (tau_s, tau_threshold)
         sigma_ss -> min (sigma_ss, 8 rho_s tau_s)
         sigma_ab -> clip (sigma_ab, -(sigma_aa+sigma_bb)/2, (sigma_aa+sigma_bb)/2)
-    but returns the derivatives with respect to the replaced variables at
-    the replaced point, which are not the derivatives of the energy
-    wherever a replacement was active. This never happens for physical
-    densities, but it does for fully-translated ones. This function
-    applies the chain rule through the replacements, in place.
+    but the derivatives it returns are those of the functional with respect
+    to the replaced variables, evaluated at the replaced point. Wherever a
+    replacement was active, these are not the derivatives of the returned
+    energy with respect to the variables we actually passed in, which also
+    need the Jacobian of the replacement. This never happens for physical
+    densities, but it does for fully-translated ones. This function applies
+    that chain rule, in place.
 
     Spin densities built from one orbital lie exactly on the boundary
     sigma_ss = 8 rho_s tau_s, where the replaced function has a kink, and

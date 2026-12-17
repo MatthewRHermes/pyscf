@@ -30,6 +30,14 @@
    against finite differences, both vW bounds and the sum rule
    tau_a + tau_b = tau on a real density, and (via 1. and 2.) the
    single-determinant limit and the Jacobian with the clamp switched on.
+6. The vW raise of tau (ftransfnal.vw_rw): partial derivatives against
+   finite differences, its rw = 0 and rw = inf limits, and (via 1. and 2.)
+   the single-determinant limit and the Jacobian with it switched on.
+7. The absolute requirements of the "Regroup to the big picture" section
+   of ~/Research/papers/offtop/derivation.pdf, with the clamp and raise on:
+   #1 0 <= zeta <= 1; #3 no derivatives of zeta -> tMGGA; #4 the GGA
+   ingredients are those of ftGGA; #6 both vW bounds hold everywhere,
+   including where Sigma <= 0. (#2 is 1. and #5 is 2. and 6.)
 '''
 
 import numpy as np
@@ -93,14 +101,23 @@ class KnownValues(unittest.TestCase):
         R = ot.get_ratio(Pi[:4], rho_tot[:4] / 2)[0]
         idx = (R < ot.R0 - 0.05) & (rho_tot[0] > 1e-4)
         self.assertGreater(np.count_nonzero(idx), 1000)
-        for clamp in (False, True):
-            ot.vw_clamp = clamp
+        # (vw_clamp, vw_rw, vw_eps_min, vw_eta, tol): exact in the limit
+        # eps_min, eta -> 0 (requirement #2), and within O(eps_min, eta) of
+        # exact at the defaults (1e-8), which are formally smooth.
+        for clamp, rw, eps_min, eta, tol in (
+                (False, None, 0, 0, 1e-8), (True, None, 0, 0, 1e-8),
+                (True, 1.0, 0, 0, 1e-8), (True, 10.0, 0, 0, 1e-8),
+                (True, None, 1e-8, 1e-8, 1e-6), (True, 1.0, 1e-8, 1e-8, 1e-6)):
+            ot.vw_clamp, ot.vw_rw, ot.vw_eps_min, ot.vw_eta = (clamp, rw,
+                                                                eps_min, eta)
             rho_t = ot.get_rho_translated(Pi, rho)
             for row, lbl in enumerate(('rho', 'rho_x', 'rho_y', 'rho_z',
                                        'tau')):
-                with self.subTest(vw_clamp=clamp, row=lbl):
-                    err = np.abs(rho_t[:, row, idx] - rho[:, row, idx]).max()
-                    self.assertLess(err, 1e-8)
+                with self.subTest(vw_clamp=clamp, vw_rw=rw, eps_min=eps_min,
+                                  row=lbl):
+                    err = np.abs(rho_t[:, row, idx] - rho[:, row, idx])
+                    scale = 1 + np.abs(rho[:, row, idx])
+                    self.assertLess((err / scale).max(), tol)
 
     def test_jT_op(self):
         mc = mcpdft.CASSCF(lih_trip, 'ftM06L', 4, (3, 1), grids_level=1)
@@ -117,13 +134,25 @@ class KnownValues(unittest.TestCase):
         # ~1e-4, and so does it on the ramp R0 <= R < R0 + vw_delta, where
         # the shoulders are narrow and the clamp is stiff; so the tolerance
         # is looser there. For R >= R0 + vw_delta it is the same as without.
-        for clamp, min_frac, step_floor, abs_tol, loose_tol in (
-                (False, 0.5, 1e-4, 1e-8, 1e-4),
-                (True, 0.15, 1e-12, 1e-6, 1e-3)):
+        # With the raise, eps_min and eta are widened so that the smooth
+        # maximum and the shoulders below R0 are resolved by the steps
+        # (the upper shoulder width eps (1 - zeta) / 2 still makes the clamp
+        # stiff near zeta = 1, where the finite differences do not converge
+        # and are excluded).
+        for clamp, rw, min_frac, step_floor, abs_tol, loose_tol in (
+                (False, None, 0.5, 1e-4, 1e-8, 1e-4),
+                (True, None, 0.15, 1e-12, 1e-6, 1e-3),
+                (True, 1.0, 0.15, 1e-12, 1e-6, 1e-3),
+                (True, 10.0, 0.15, 1e-12, 1e-6, 1e-3)):
             ot.vw_clamp, ot.vw_eps_max, ot.vw_delta = clamp, 0.5, 0.1
-            with self.subTest(vw_clamp=clamp):
+            ot.vw_rw = rw
+            ot.vw_eps_min, ot.vw_eta = (0.0, 0.0) if rw is None else (0.3,
+                                                                      0.1)
+            with self.subTest(vw_clamp=clamp, vw_rw=rw):
                 self._check_jT_op(ot, rho, Pi, min_frac, step_floor, abs_tol,
-                                  loose_tol)
+                                  loose_tol,
+                                  zeta_margin=(0 if rw is None else 1e-3))
+        ot.vw_rw, ot.vw_eps_min, ot.vw_eta = None, 0.0, 0.0
         ot.vw_clamp = False
         tau_free = ot.get_rho_translated(Pi, rho)[:, 4]
         ot.vw_clamp = True
@@ -132,9 +161,12 @@ class KnownValues(unittest.TestCase):
             np.abs(tau_clamp - tau_free) > 1e-6 * np.abs(tau_free)), 1000)
 
     def _check_jT_op(self, ot, rho, Pi, min_frac, step_floor, abs_tol,
-                     loose_tol):
+                     loose_tol, zeta_margin=0):
+        # zeta_margin: exclude points with 1 - zeta < zeta_margin, where the
+        # shoulders of the clamp (if eps_min > 0) are too narrow for the steps
         rho_tot = rho.sum(0)
         R = ot.get_ratio(Pi[:4], rho_tot[:4] / 2)[0]
+        zeta = ot.get_zeta(R, fn_deriv=0)[0]
         R_tight = ot.R0 + (ot.vw_delta if ot.vw_clamp else 0)
         tol = np.where(R >= R_tight, 1e-4, loose_tol)
         ngrid = rho.shape[-1]
@@ -176,7 +208,7 @@ class KnownValues(unittest.TestCase):
             # where the step crosses a kink, at which the central difference
             # converges to the mean of the one-sided slopes (e.g., the hard
             # clip of the vW clamp at one-orbital spin densities)
-            idx = ((rho_tot[0] > 1e-6)
+            idx = ((rho_tot[0] > 1e-6) & (1 - zeta >= zeta_margin)
                    & (np.abs(num[0] - num[1]) < 1e-4 * scale)
                    & (np.abs(fwd - bwd) < 1e-4 * kink_scale))
             rel = np.abs(num[1] - ana)[idx] / scale[idx] / tol[idx]
@@ -300,6 +332,7 @@ class KnownValues(unittest.TestCase):
             # the bound may be violated by 1e-8 Sigma <= 1e-8 tau
             tol = 1e-7 * np.abs(tau) + 1e-14
             return np.count_nonzero(slack < -tol, axis=1)
+        ot.vw_rw = None  # clamp alone (keeps tau_a + tau_b = tau)
         for clamp in (False, True):
             ot.vw_clamp = clamp
             rho_t = ot.get_rho_translated(Pi, rho)
@@ -313,9 +346,172 @@ class KnownValues(unittest.TestCase):
                 err = np.abs(rho_t[:, 4].sum(0) - rho.sum(0)[4]).max()
                 self.assertLess(err, 1e-12)
 
+    def _random_clamp_inputs(self, n=4000, seed=1):
+        rng = np.random.default_rng(seed)
+        return dict(rho=rng.uniform(0.05, 1, n), R=rng.uniform(0.0, 1.2, n),
+                    srr=rng.uniform(0, 0.3, n), sRR=rng.uniform(0, 2, n),
+                    tau=rng.uniform(0.2, 2, n), tau_Rt=rng.normal(0, 3, n))
+
+    @staticmethod
+    def _slacks(v, z, tau_zeta, tau_t):
+        '''vW slacks (s_a, s_b) of the translated spin densities from the
+        (rho, zeta, srr, srz, szz, tau~, tau_zeta) list (derivation.pdf,
+        Eqs. slack_up and slack_down)'''
+        r, zz = v['rho'], z[0]
+        szz = z[1] * z[1] * v['sRR']
+        T = tau_t - v['srr'] / (8 * r)
+        sa = (r * tau_zeta + (1 + zz) * T - r * szz / (8 * (1 + zz))) / 2
+        sb = (-r * tau_zeta + (1 - zz) * T - r * szz / (8 * (1 - zz))) / 2
+        return sa, sb
+
+    def test_vw_raise_partials(self):
+        ot = mcpdft.otfnal.get_transfnal(lih.mol, 'ftM06L')
+        v = self._random_clamp_inputs()
+        for rw, tol in ((0.0, 1e-5), (1.0, 1e-5), (10.0, 1e-5),
+                        (np.inf, 1e-3)):
+            kw = dict(eps_max=0.5, delta=0.1, R0=ot.R0, eps_min=1e-2, rw=rw,
+                      eta=1e-2)
+            def f(v, deriv=False):
+                z = ot.get_zeta(v['R'], fn_deriv=3)
+                return tfnal_derivs._vw_enforce(v['rho'], v['R'], v['srr'],
+                    v['sRR'], v['tau'], v['tau_Rt'], z, deriv=deriv, **kw)
+            tz, tt, skipped, dtz, dtt = f(v, deriv=True)
+            self.assertEqual(np.count_nonzero(skipped), 0)
+            # rw = 0 raises only where Sigma < 0 (+ eta)
+            self.assertGreater(np.count_nonzero(tt > v['tau']), 100)
+            for key in tfnal_derivs._VW_CLAMP_VARS:
+                for out, d in ((0, dtz), (1, dtt)):
+                    num = []
+                    for h in (1e-6, 1e-7):
+                        p, m = dict(v), dict(v)
+                        p[key] = v[key] + h
+                        m[key] = v[key] - h
+                        num.append((f(p)[out] - f(m)[out]) / (2 * h))
+                    conv = (np.abs(num[0] - num[1])
+                            < 1e-4 * (1 + np.abs(num[1])))
+                    err = (np.abs(num[1] - d[key])[conv]
+                           / (1 + np.abs(d[key][conv])))
+                    with self.subTest(rw=rw, var=key, out=out):
+                        self.assertGreater(np.count_nonzero(conv), 0.99 * len(conv))
+                        self.assertLess(err.max(), tol)
+
+    def test_vw_raise_limits(self):
+        # Hard versions (eps = eta = 0): rw = 0 raises tau by exactly
+        # max(0, -Sigma), rw = inf by exactly the amount that makes both
+        # slacks nonnegative with tau_zeta^ft kept. With a tiny margin eta
+        # (at eta = 0, rw = 0 lands on Sigma~ = 0, where the clamp is
+        # undefined) any rw then satisfies both vW bounds, and rw = inf
+        # keeps tau_zeta^ft (and so tau_Pi).
+        ot = mcpdft.otfnal.get_transfnal(lih.mol, 'ftM06L')
+        v = self._random_clamp_inputs(seed=4)
+        z = ot.get_zeta(v['R'], fn_deriv=3)
+        tft = z[1] * v['tau_Rt'] + z[2] * v['sRR'] / 8
+        sa, sb = self._slacks(v, z, tft, v['tau'])
+        self.assertGreater(np.count_nonzero(sa + sb < 0), 100)
+        self.assertGreater(np.count_nonzero(np.minimum(sa, sb) < 0), 1000)
+        # (where both slacks are negative, rw = inf adds the two face
+        # shares; see _vw_raise_tau)
+        expect = {0.0: np.maximum(0, -(sa + sb)),
+                  np.inf: np.maximum(-(sa + sb),
+                                     2 * np.maximum(-sa, 0) / (1 + z[0])
+                                     + 2 * np.maximum(-sb, 0) / (1 - z[0]))}
+        for rw in (0.0, 0.1, 1.0, 10.0, np.inf):
+            dT = tfnal_derivs._vw_raise_tau(v['rho'], v['R'], v['srr'],
+                v['sRR'], v['tau'], v['tau_Rt'], z, rw, 0.0)
+            if rw in expect:
+                with self.subTest(rw=rw, check='raise'):
+                    err = np.abs(dT - expect[rw]) / (1 + expect[rw])
+                    self.assertLess(err.max(), 1e-10)
+            tz, tt, skipped = tfnal_derivs._vw_enforce(v['rho'], v['R'],
+                v['srr'], v['sRR'], v['tau'], v['tau_Rt'], z, eps_max=0.0,
+                delta=0.05, R0=ot.R0, rw=rw, eta=1e-10, eps_min=0.0)
+            sa1, sb1 = self._slacks(v, z, tz, tt)
+            ok = ~skipped
+            with self.subTest(rw=rw, check='vW'):
+                self.assertGreater(np.count_nonzero(ok), 0.99 * len(ok))
+                self.assertGreater(np.minimum(sa1, sb1)[ok].min(),
+                                   -1e-7 * v['tau'][ok].max())
+            if np.isinf(rw):
+                with self.subTest(rw=rw, check='tau_Pi kept'):
+                    err = np.abs(tz - tft)[ok] / (1 + np.abs(tft[ok]))
+                    self.assertLess(err.max(), 1e-6)
+
+    def test_absolute_requirements(self):
+        # Requirement numbers refer to the "Regroup to the big picture"
+        # section of ~/Research/papers/offtop/derivation.pdf
+        # The singlet LiH CAS(2,2) density has many points with Sigma <= 0
+        # (one-orbital-dominated, below R0); the (3,1) density has none.
+        for mf, ncas, nelecas in ((lih, 2, 2), (lih_trip, 4, (3, 1))):
+            mc = mcpdft.CASSCF(mf, 'ftM06L', ncas, nelecas, grids_level=1)
+            mc.run()
+            with self.subTest(nelecas=nelecas):
+                self._check_requirements(mc, expect_skip=(nelecas == 2))
+
+    def _check_requirements(self, mc, expect_skip):
+        ot = mc.otfnal
+        rho, Pi = get_dens(mc)
+        tau = rho.sum(0)[4]
+        with self.subTest(req=1):
+            z = ot.get_zeta(np.linspace(0, 2, 2001), fn_deriv=0)[0]
+            self.assertGreaterEqual(z.min(), 0)
+            self.assertLessEqual(z.max(), 1)
+        # #4: compare with the ftGGA translation of the same densities
+        ot_gga = mcpdft.otfnal.get_transfnal(mc.mol, 'ftPBE')
+        rho_gga = ot_gga.get_rho_translated(Pi[:4], rho[:, :4])
+        # without the raise, Sigma <= 0 points are left in violation
+        ot.vw_clamp, ot.vw_rw = True, None
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter('always',
+                                  mcpdft.otfnal.FtMGGAPrototypeWarning)
+            ot.get_rho_translated(Pi, rho)
+        nskip_before = sum('skipped' in str(x.message) for x in w)
+        for rw in (0.0, 1.0, 10.0):
+            ot.vw_clamp, ot.vw_rw = True, rw
+            ot.vw_eps_min, ot.vw_eta = 1e-8, 1e-8
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter('always',
+                                      mcpdft.otfnal.FtMGGAPrototypeWarning)
+                rho_t = ot.get_rho_translated(Pi, rho)
+            with self.subTest(req=4, rw=rw):
+                self.assertLess(np.abs(rho_t[:, :4] - rho_gga).max(), 1e-12)
+            with self.subTest(req=6, rw=rw, check='no skipped points'):
+                self.assertFalse(any('skipped' in str(x.message) for x in w))
+            with self.subTest(req=6, rw=rw, check='vW'):
+                sigma = (rho_t[:, 1:4] ** 2).sum(1)
+                ok = rho_t[:, 0] > 1e-10
+                slack = np.zeros_like(sigma)
+                slack[ok] = rho_t[:, 4][ok] - sigma[ok] / (8 * rho_t[:, 0][ok])
+                self.assertGreater(slack.min(), -1e-7 * np.abs(tau).max())
+            with self.subTest(req=6, rw=rw, check='tau~ >= tau'):
+                self.assertGreater((rho_t[:, 4].sum(0) - tau).min(), -1e-12)
+        with self.subTest(req=6, check='Sigma <= 0 occurs here'):
+            if expect_skip:
+                self.assertGreater(nskip_before, 0)
+            else:
+                self.assertEqual(nskip_before, 0)
+        # #3: without derivatives of zeta (sRR = tau_R~ = 0) and with
+        # tau > tau_W, the clamp and raise leave tMGGA (tau_zeta = 0) alone
+        v = self._random_clamp_inputs(seed=5)
+        v['sRR'][:] = 0
+        v['tau_Rt'][:] = 0
+        v['tau'] = (1.01 + v['tau']) * v['srr'] / (8 * v['rho'])
+        z = ot.get_zeta(v['R'], fn_deriv=3)
+        for rw in (None, 0.0, 1.0, np.inf):
+            tz, tt, skipped = tfnal_derivs._vw_enforce(v['rho'], v['R'],
+                v['srr'], v['sRR'], v['tau'], v['tau_Rt'], z,
+                **dict(ot._vw_clamp_params(), rw=rw))
+            with self.subTest(req=3, rw=rw):
+                self.assertLess(np.abs(tz).max(), 1e-14)
+                self.assertLess(np.abs(tt - v['tau']).max(), 1e-14)
+        ot.vw_clamp, ot.vw_rw = False, None
+
     def test_eff_2body_symmetry(self):
-        for fnal, asym in (('tM06L', False), ('ftM06L', True)):
-            mc = mcpdft.CASSCF(lih, fnal, 2, 2, grids_level=1).run()
+        for fnal, asym, rw in (('tM06L', False, None), ('ftM06L', True, None),
+                               ('ftM06L', True, 1.0)):
+            mc = mcpdft.CASSCF(lih, fnal, 2, 2, grids_level=1)
+            if rw is not None:
+                mc.otfnal.vw_clamp, mc.otfnal.vw_rw = True, rw
+            mc.run()
             veff2 = mc.get_pdft_veff(jk_pc=True)[1]
             ncore, ncas = mc.ncore, mc.ncas
             nocc = ncore + ncas
@@ -323,7 +519,7 @@ class KnownValues(unittest.TestCase):
             ppaa = veff2.ppaa
             aaaa = papa[ncore:nocc, :, ncore:nocc, :]
             # 8-fold symmetry always holds
-            with self.subTest(fnal=fnal, sym='8-fold'):
+            with self.subTest(fnal=fnal, rw=rw, sym='8-fold'):
                 self.assertAlmostEqual(lib.fp(aaaa),
                     lib.fp(aaaa.transpose(1, 0, 2, 3)), 9)
                 self.assertAlmostEqual(lib.fp(aaaa),
@@ -332,7 +528,7 @@ class KnownValues(unittest.TestCase):
             d_aaaa = np.abs(aaaa - aaaa.transpose(0, 3, 2, 1)).max()
             d_ppaa = np.abs(ppaa - papa.transpose(0, 2, 1, 3)).max()
             d_k = np.abs(veff2.k_pc - veff2.j_pc).max()
-            with self.subTest(fnal=fnal, sym='exchange'):
+            with self.subTest(fnal=fnal, rw=rw, sym='exchange'):
                 if asym:
                     self.assertGreater(d_aaaa, 1e-3)
                     self.assertGreater(d_ppaa, 1e-3)

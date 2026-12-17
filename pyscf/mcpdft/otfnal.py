@@ -47,8 +47,10 @@ FT_C = getattr(__config__, 'mcpdft_otfnal_ftransfnal_C', -85.38149682)
 #
 # FT_VW_CLAMP: switch. False reproduces the unclamped ftMGGA translation
 #   (which can violate the vW bound, and even give negative tau). True keeps
-#   tau_s^t >= sigma_ss^t / (8 rho_s^t) for both spins and
-#   tau_a^t + tau_b^t = tau. Off by default until it has been tested.
+#   tau_s^t >= sigma_ss^t / (8 rho_s^t) for both spins (and, with
+#   FT_VW_RW = None, tau_a^t + tau_b^t = tau). On by default (with the raise
+#   of FT_VW_RW below) since 2026-12-17; see
+#   ~/Calculations/possible_lpdft_bug/ftMGGA_auto/vw_raise.
 # FT_VW_EPS_MAX: width of the "shoulders" of the clamp, as a fraction of the
 #   vW slack, once the ramp has finished (R >= R0 + FT_VW_DELTA).
 #   0 < eps_max < 1.
@@ -73,9 +75,42 @@ FT_C = getattr(__config__, 'mcpdft_otfnal_ftransfnal_C', -85.38149682)
 #   These second derivatives enter only translation Hessians (d_jT_op),
 #   which are not yet implemented for meta-GGAs, not the L-PDFT effective
 #   Hamiltonian. The default 0.05 is a guess and has not been tuned.
-FT_VW_CLAMP = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_clamp', False)
+FT_VW_CLAMP = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_clamp', True)
 FT_VW_EPS_MAX = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eps_max', 0.1)
 FT_VW_DELTA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_delta', 0.05)
+# FT_VW_EPS_MIN: floor of the shoulder width, so that eps = eps_min +
+#   (eps_max - eps_min) S((R - R0) / delta). 0 gives the hard clip below R0
+#   described above. Any eps_min > 0 (default 1e-8) makes the clamp
+#   formally C^2 everywhere, at the cost of an O(eps_min) change of tau^t at
+#   single determinants that sit on the bound (one-orbital spin densities),
+#   i.e., single-determinant exactness holds only in the limit eps_min -> 0.
+#   Second derivatives near the bound scale like 1/eps_min below R0.
+# FT_VW_RW: None, or the weight ratio rw = a_x/a_T >= 0 (np.inf allowed) of
+#   the vW raise of tau (see the section "vW raise of the translated
+#   tau_rho" in tfnal_derivs.py). None: no raise, and Sigma <= 0 points are
+#   left unclamped. Otherwise the spin-summed translated tau is raised
+#   (tau_a^t + tau_b^t = tau~ >= tau) before the tau_zeta clamp, so that both
+#   vW bounds hold everywhere, and rw sets how much of each violation is
+#   absorbed by raising tau (which keeps tau_Pi) rather than by clamping
+#   tau_zeta (which switches tau_Pi off).
+#   0: only as much raise as the clamp needs (Sigma~ > 0).
+#   np.inf: raise only; tau_Pi is kept everywhere but tau~ diverges as
+#     zeta -> 1.
+#   Only used if vw_clamp is True. The default 1.0 is a starting value from
+#   a LiF grid-level scan (SA(2)-CASSCF(2,2)/aug-cc-pVDZ, R = 3.5-4.5 A,
+#   grid levels 2-6; ~/Calculations/possible_lpdft_bug/ftMGGA_auto/
+#   vw_raise): it keeps 50-72% of the tau_Pi sensitivity of tau_m at the
+#   points where the enforcement acts, with a grid spread of the L-PDFT gap
+#   close to that of the clamp alone; larger rw keeps more tau_Pi but
+#   increases the grid spread (up to 1.4 kcal/mol at rw = inf). It has not
+#   been tuned on anything else.
+# FT_VW_ETA: width of the smooth maximum in the raise, and margin by which
+#   the raised Sigma stays positive, as a fraction of tau. Any eta > 0 makes
+#   the raise C^2, at the cost of an O(eta) raise at points that sit exactly
+#   on a vW bound (single determinants with one-orbital spin densities).
+FT_VW_EPS_MIN = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eps_min', 1e-8)
+FT_VW_RW = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_rw', 1.0)
+FT_VW_ETA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eta', 1e-8)
 
 OT_ALIAS = {
     'MC23': 'tMC23',
@@ -817,7 +852,7 @@ class ftransfnal (transfnal):
         vw_clamp : bool
             Meta-GGAs only. If True, clamp the fully-translated kinetic
             energy densities so that they satisfy the von Weizsaecker
-            bound. See tfnal_derivs._vw_clamp_tau_zeta. Default False.
+            bound. See tfnal_derivs._vw_clamp_tau_zeta. Default True.
         vw_eps_max : float
             Meta-GGAs with vw_clamp only. Width of the smooth shoulders of
             the clamp. Default 0.1. See FT_VW_EPS_MAX in this module.
@@ -825,6 +860,17 @@ class ftransfnal (transfnal):
             Meta-GGAs with vw_clamp only. Width in R of the ramp from a hard
             clip at R0 to shoulders of width vw_eps_max. Default 0.05. See
             FT_VW_DELTA in this module.
+        vw_eps_min : float
+            Meta-GGAs with vw_clamp only. Floor of the shoulder width (0:
+            hard clip below R0). See FT_VW_EPS_MIN in this module.
+        vw_rw : None or float
+            Meta-GGAs with vw_clamp only. None: no raise of tau. Otherwise
+            raise the translated tau~ = tau_a^t + tau_b^t before the clamp,
+            with weight ratio vw_rw between raising tau and clamping
+            tau_zeta. Default 1.0. See FT_VW_RW in this module.
+        vw_eta : float
+            Meta-GGAs with vw_clamp and vw_rw only. Smoothing width and
+            margin of the raise. See FT_VW_ETA in this module.
     '''
 
     transl_prefix='ft'
@@ -839,6 +885,9 @@ class ftransfnal (transfnal):
         self.vw_clamp=FT_VW_CLAMP
         self.vw_eps_max=FT_VW_EPS_MAX
         self.vw_delta=FT_VW_DELTA
+        self.vw_eps_min=FT_VW_EPS_MIN
+        self.vw_rw=FT_VW_RW
+        self.vw_eta=FT_VW_ETA
         self.otxc = 'ft' + ks.xc
         self._numint = copy.copy (ks._numint)
         self._numint.libxc = libxc
@@ -898,9 +947,9 @@ class ftransfnal (transfnal):
 
         if is_mgga:
             assert (Pi.shape[0] > 4), Pi.shape
-            w = self._get_tau_zeta_terms (Pi, rho_avg, R, zeta)
-            rho_ft[0][-1] += w
-            rho_ft[1][-1] -= w
+            w, dtau = self._get_tau_zeta_terms (Pi, rho_avg, R, zeta)
+            rho_ft[0][-1] += w + dtau * (1 + zeta[0]) / 2
+            rho_ft[1][-1] += dtau * (1 - zeta[0]) / 2 - w
             # TODO(ftMGGA): decide what to do about negative translated tau
             tau_ft = rho_ft[:,-1]
             nneg = np.count_nonzero (tau_ft < 0)
@@ -941,10 +990,18 @@ class ftransfnal (transfnal):
             zeta : ndarray of shape (3, ngrids)
                 zeta and its first two derivatives wrt R (see "get_zeta")
 
+        If also self.vw_rw is not None, the spin-summed kinetic energy
+        density is first raised to tau~ = tau + dtau (see
+        tfnal_derivs._vw_raise_tau), and the clamp uses tau~.
+
         Returns:
             w : ndarray of shape (ngrids)
+            dtau : ndarray of shape (ngrids)
+                tau~ - tau, to be distributed as dtau (1 +- zeta) / 2 to the
+                alpha and beta kinetic energy densities (zero unless raising)
         '''
         w = np.zeros_like (rho_avg[0])
+        dtau = np.zeros_like (rho_avg[0])
         idx = (rho_avg[0] >= (1e-15 / 2)) & (zeta[1] != 0)
         rho0 = 2 * rho_avg[0,idx]
         drho = 2 * rho_avg[1:4,idx]
@@ -963,8 +1020,9 @@ class ftransfnal (transfnal):
         tau_zeta = z1 * tau_Rt + z2 * sigma_RR / 8
         vw_clamp = self._vw_clamp_params ()
         if vw_clamp is not None:
-            tau_zeta, skipped = tfnal_derivs._vw_clamp_tau_zeta (rho0, R0,
+            tau_zeta, tau_t, skipped = tfnal_derivs._vw_enforce (rho0, R0,
                 sigma_rr, sigma_RR, tau_rho, tau_Rt, zeta[:,idx], **vw_clamp)
+            dtau[idx] = tau_t - tau_rho
             nskip = np.count_nonzero (skipped)
             if nskip:
                 # TODO(ftMGGA): decide what to do where Sigma <= 0
@@ -974,14 +1032,16 @@ class ftransfnal (transfnal):
                     "both vW bounds there", FtMGGAPrototypeWarning,
                     stacklevel=3)
         w[idx] = (rho0 * tau_zeta + z1 * sigma_rR / 4) / 2
-        return w
+        return w, dtau
 
     def _vw_clamp_params (self):
-        ''' Keyword arguments of tfnal_derivs._vw_clamp_tau_zeta, or None if
-        the vW clamp is switched off. See FT_VW_CLAMP etc. in this module. '''
+        ''' Keyword arguments of tfnal_derivs._vw_enforce, or None if the vW
+        clamp is switched off. See FT_VW_CLAMP etc. in this module. '''
         if not getattr (self, 'vw_clamp', False): return None
         return {'eps_max': self.vw_eps_max, 'delta': self.vw_delta,
-                'R0': self.R0}
+                'R0': self.R0, 'eps_min': getattr (self, 'vw_eps_min', 0.0),
+                'rw': getattr (self, 'vw_rw', None),
+                'eta': getattr (self, 'vw_eta', 0.0)}
 
     def get_zeta (self, R, fn_deriv=1):
         r''' Compute the intermediate zeta used to compute the translated spin

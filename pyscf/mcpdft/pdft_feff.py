@@ -120,7 +120,7 @@ def kernel(ot, dm1s, cascm2, c_dm1s, c_cascm2, mo_coeff, ncore, ncas, max_memory
     gc.collect()
     remaining_floats = (max_memory - current_memory()[0]) * 1e6 / 8
     nderiv_rho = (1, 4, 10)[dens_deriv]  # ?? for meta-GGA
-    nderiv_Pi = (1, 4)[ot.Pi_deriv]
+    nderiv_Pi = (1, 4, 6)[ot.Pi_deriv]
     ncols = 4 + nderiv_rho * nao  # ao, weight, coords
     ncols += nderiv_rho * 4 + nderiv_Pi  # rho, rho_a, rho_c, Pi
     ncols += 1 + nderiv_rho + nderiv_Pi  # eot, vot

@@ -1211,7 +1211,6 @@ def get_transfnal (mol, otxc):
         fnal_class = transfnal
     elif otxc.upper ().startswith ('FT'):
         xc_base = otxc[2:]
-        _sanity_check_ftot(xc_base)
         fnal_class = ftransfnal
     else:
         raise NotImplementedError (
@@ -1220,6 +1219,8 @@ def get_transfnal (mol, otxc):
         )
     # Try to register the functional with libxc, if not already done
     xc_base = _get_registered_ot_functional (xc_base, mol)
+    if fnal_class is ftransfnal:
+        _sanity_check_ftot(xc_base)
 
     xc_base = OT_HYB_ALIAS.get (xc_base.upper (), xc_base)
 

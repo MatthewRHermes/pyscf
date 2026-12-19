@@ -820,8 +820,8 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
 # --------------------------------------------------------------------------
 # vW clamp of tau_zeta
 # --------------------------------------------------------------------------
-# TODO(ftMGGA): prototype; see ~/Research/papers/offtop/derivation.pdf,
-# subsection "The smooth clamp as part of the L_rhoR~ -> L_rhozeta step".
+# TODO(ftMGGA): prototype. The clamp is applied as part of the
+# L_rhoR~ -> L_rhozeta step.
 #
 # The translated spin kinetic energy densities sum to the real one,
 # tau_a^t + tau_b^t = tau, and can be written
@@ -1082,9 +1082,7 @@ def _vw_clamp_tau_zeta(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta,
 # --------------------------------------------------------------------------
 # vW raise of the translated tau_rho
 # --------------------------------------------------------------------------
-# TODO(ftMGGA): prototype; see ~/Research/papers/offtop/derivation.pdf,
-# subsection "Regroup to the big picture" and the paragraphs on
-# Eq. (transl_charge_denmat).
+# TODO(ftMGGA): prototype.
 #
 # The tau_zeta clamp above cannot help where Sigma <= 0, and wherever it
 # saturates it switches off tau_Pi (the off-top Laplacian). The raise

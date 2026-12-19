@@ -49,8 +49,7 @@ FT_C = getattr(__config__, 'mcpdft_otfnal_ftransfnal_C', -85.38149682)
 #   (which can violate the vW bound, and even give negative tau). True keeps
 #   tau_s^t >= sigma_ss^t / (8 rho_s^t) for both spins (and, with
 #   FT_VW_RW = None, tau_a^t + tau_b^t = tau). On by default (with the raise
-#   of FT_VW_RW below) since 2026-12-17; see
-#   ~/Calculations/possible_lpdft_bug/ftMGGA_auto/vw_raise.
+#   of FT_VW_RW below) since 2026-12-17.
 # FT_VW_EPS_MAX: width of the "shoulders" of the clamp, as a fraction of the
 #   vW slack, once the ramp has finished (R >= R0 + FT_VW_DELTA).
 #   0 < eps_max < 1.
@@ -98,8 +97,7 @@ FT_VW_DELTA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_delta', 0.05)
 #     zeta -> 1.
 #   Only used if vw_clamp is True. The default 1.0 is a starting value from
 #   a LiF grid-level scan (SA(2)-CASSCF(2,2)/aug-cc-pVDZ, R = 3.5-4.5 A,
-#   grid levels 2-6; ~/Calculations/possible_lpdft_bug/ftMGGA_auto/
-#   vw_raise): it keeps 50-72% of the tau_Pi sensitivity of tau_m at the
+#   grid levels 2-6): it keeps 50-72% of the tau_Pi sensitivity of tau_m at the
 #   points where the enforcement acts, with a grid spread of the L-PDFT gap
 #   close to that of the clamp alone; larger rw keeps more tau_Pi but
 #   increases the grid spread (up to 1.4 kcal/mol at rw = inf). It has not

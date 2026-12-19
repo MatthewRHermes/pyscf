@@ -33,11 +33,17 @@
 6. The vW raise of tau (ftransfnal.vw_rw): partial derivatives against
    finite differences, its rw = 0 and rw = inf limits, and (via 1. and 2.)
    the single-determinant limit and the Jacobian with it switched on.
-7. The absolute requirements of the "Regroup to the big picture" section
-   of ~/Research/papers/offtop/derivation.pdf, with the clamp and raise on:
-   #1 0 <= zeta <= 1; #3 no derivatives of zeta -> tMGGA; #4 the GGA
-   ingredients are those of ftGGA; #6 both vW bounds hold everywhere,
-   including where Sigma <= 0. (#2 is 1. and #5 is 2. and 6.)
+7. The absolute requirements on the ftMGGA translation, with the clamp
+   and raise on:
+     #1 0 <= zeta <= 1;
+     #2 single-determinant limit (tested by 1.);
+     #3 dropping all derivatives of zeta recovers tMGGA;
+     #4 tau_rho = tau_Pi = 0 recovers ftGGA (the GGA ingredients are those
+        of ftGGA);
+     #5 the translation is at least twice smoothly differentiable (tested
+        by 2. and 6.);
+     #6 both vW bounds hold everywhere, including where Sigma <= 0, so that
+        libxc does not clip the translated densities.
 '''
 
 import numpy as np
@@ -355,8 +361,8 @@ class KnownValues(unittest.TestCase):
     @staticmethod
     def _slacks(v, z, tau_zeta, tau_t):
         '''vW slacks (s_a, s_b) of the translated spin densities from the
-        (rho, zeta, srr, srz, szz, tau~, tau_zeta) list (derivation.pdf,
-        Eqs. slack_up and slack_down)'''
+        (rho, zeta, srr, srz, szz, tau~, tau_zeta) list (see the section
+        "vW clamp of tau_zeta" in tfnal_derivs.py)'''
         r, zz = v['rho'], z[0]
         szz = z[1] * z[1] * v['sRR']
         T = tau_t - v['srr'] / (8 * r)
@@ -437,8 +443,7 @@ class KnownValues(unittest.TestCase):
                     self.assertLess(err.max(), 1e-6)
 
     def test_absolute_requirements(self):
-        # Requirement numbers refer to the "Regroup to the big picture"
-        # section of ~/Research/papers/offtop/derivation.pdf
+        # Requirement numbers refer to item 7. of the module docstring
         # The singlet LiH CAS(2,2) density has many points with Sigma <= 0
         # (one-orbital-dominated, below R0); the (3,1) density has none.
         for mf, ncas, nelecas in ((lih, 2, 2), (lih_trip, 4, (3, 1))):

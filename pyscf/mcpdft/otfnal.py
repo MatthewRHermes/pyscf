@@ -38,12 +38,12 @@ FT_B = getattr(__config__, 'mcpdft_otfnal_ftransfnal_B', -379.47331922)
 FT_C = getattr(__config__, 'mcpdft_otfnal_ftransfnal_C', -85.38149682)
 
 # TODO(ftMGGA): tunable parameters of the von Weizsaecker (vW) clamp of the
-# fully-translated kinetic energy densities. The clamp itself, and the two
-# tunable *shape functions* (the ramp S and the shoulder phi), are in the
+# fully-translated kinetic energy densities. The clamp itself, and the
+# smooth switching functions it is built from, are in the
 # section "vW clamp of tau_zeta" of tfnal_derivs.py, which also explains what
 # the clamp does. Each ftransfnal instance copies these into attributes of
 # the same name in lower case without the FT_ prefix (vw_clamp, vw_eps_max,
-# vw_delta), which can be changed after construction.
+# vw_delta, ...), which can be changed after construction.
 #
 # FT_VW_CLAMP: switch. False reproduces the unclamped ftMGGA translation
 #   (which can violate the vW bound, and even give negative tau). True keeps
@@ -53,8 +53,8 @@ FT_C = getattr(__config__, 'mcpdft_otfnal_ftransfnal_C', -85.38149682)
 # FT_VW_EPS_MAX: width of the "shoulders" of the clamp, as a fraction of the
 #   vW slack, once the ramp has finished (R >= R0 + FT_VW_DELTA).
 #   0 < eps_max < 1.
-#   Larger: the clamp is smoother (its second derivative scales like
-#     1/eps), but it changes tau^t at more points, by O(eps), including
+#   Larger: the clamp is smoother (its k-th derivative scales like
+#     1/eps^(k-1)), but it changes tau^t at more points, by O(eps), including
 #     points (e.g., single determinants) inside the smoothing window where
 #     the unclamped translation already satisfies the bound.
 #   Smaller: closer to a hard clip, with larger second derivatives near the
@@ -80,7 +80,7 @@ FT_VW_DELTA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_delta', 0.05)
 # FT_VW_EPS_MIN: floor of the shoulder width, so that eps = eps_min +
 #   (eps_max - eps_min) S((R - R0) / delta). 0 gives the hard clip below R0
 #   described above. Any eps_min > 0 (default 1e-8) makes the clamp
-#   formally C^2 everywhere, at the cost of an O(eps_min) change of tau^t at
+#   formally C^n everywhere, at the cost of an O(eps_min) change of tau^t at
 #   single determinants that sit on the bound (one-orbital spin densities),
 #   i.e., single-determinant exactness holds only in the limit eps_min -> 0.
 #   Second derivatives near the bound scale like 1/eps_min below R0.
@@ -97,18 +97,32 @@ FT_VW_DELTA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_delta', 0.05)
 #     zeta -> 1.
 #   Only used if vw_clamp is True. The default 1.0 is a starting value from
 #   a LiF grid-level scan (SA(2)-CASSCF(2,2)/aug-cc-pVDZ, R = 3.5-4.5 A,
-#   grid levels 2-6): it keeps 50-72% of the tau_Pi sensitivity of tau_m at the
-#   points where the enforcement acts, with a grid spread of the L-PDFT gap
-#   close to that of the clamp alone; larger rw keeps more tau_Pi but
-#   increases the grid spread (up to 1.4 kcal/mol at rw = inf). It has not
-#   been tuned on anything else.
+#   grid levels 2-6; repeated with FT_VW_SMOOTH_ORDER = 2 on 2026-12-21):
+#   it keeps about 50-75% of the tau_Pi sensitivity of tau_m at the points
+#   where the enforcement acts (this diagnostic is reproducible only to
+#   about +-0.1 between runs), with a grid spread of the L-PDFT gap within
+#   0.25 kcal/mol of that of the clamp alone; larger rw keeps more tau_Pi
+#   but increases the grid spread (up to 1.4 kcal/mol at rw = inf). It has
+#   not been tuned on anything else.
 # FT_VW_ETA: width of the smooth maximum in the raise, and margin by which
 #   the raised Sigma stays positive, as a fraction of tau. Any eta > 0 makes
-#   the raise C^2, at the cost of an O(eta) raise at points that sit exactly
+#   the raise C^n, at the cost of an O(eta) raise at points that sit exactly
 #   on a vW bound (single determinants with one-orbital spin densities).
 FT_VW_EPS_MIN = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eps_min', 1e-8)
 FT_VW_RW = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_rw', 1.0)
 FT_VW_ETA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eta', 1e-8)
+# FT_VW_SMOOTH_ORDER: integer n >= 1, the order of the smoothstep S_n from
+#   which every smooth switch of the clamp and the raise is built (see the
+#   section "Smooth switching functions of the vW enforcement" in
+#   tfnal_derivs.py). Every switch is then continuous through its n-th
+#   derivative.
+#   Larger: more continuous derivatives, but steeper slopes in the middle
+#     of each switching interval.
+#   n = 2 (C^2) is the smallest order for which the translation Hessians
+#   (d_jT_op) are continuous; they are not yet implemented for meta-GGAs.
+#   The default 2 has not been tuned.
+FT_VW_SMOOTH_ORDER = getattr(__config__,
+                             'mcpdft_otfnal_ftransfnal_vw_smooth_order', 2)
 
 OT_ALIAS = {
     'MC23': 'tMC23',
@@ -869,6 +883,11 @@ class ftransfnal (transfnal):
         vw_eta : float
             Meta-GGAs with vw_clamp and vw_rw only. Smoothing width and
             margin of the raise. See FT_VW_ETA in this module.
+        vw_smooth_order : int
+            Meta-GGAs with vw_clamp only. Order n >= 1 of the smoothstep
+            from which all switching functions of the clamp and the raise
+            are built (each is C^n). Default 2. See FT_VW_SMOOTH_ORDER in
+            this module.
     '''
 
     transl_prefix='ft'
@@ -886,6 +905,7 @@ class ftransfnal (transfnal):
         self.vw_eps_min=FT_VW_EPS_MIN
         self.vw_rw=FT_VW_RW
         self.vw_eta=FT_VW_ETA
+        self.vw_smooth_order=FT_VW_SMOOTH_ORDER
         self.otxc = 'ft' + ks.xc
         self._numint = copy.copy (ks._numint)
         self._numint.libxc = libxc
@@ -1039,7 +1059,8 @@ class ftransfnal (transfnal):
         return {'eps_max': self.vw_eps_max, 'delta': self.vw_delta,
                 'R0': self.R0, 'eps_min': getattr (self, 'vw_eps_min', 0.0),
                 'rw': getattr (self, 'vw_rw', None),
-                'eta': getattr (self, 'vw_eta', 0.0)}
+                'eta': getattr (self, 'vw_eta', 0.0),
+                'order': getattr (self, 'vw_smooth_order', 2)}
 
     def get_zeta (self, R, fn_deriv=1):
         r''' Compute the intermediate zeta used to compute the translated spin

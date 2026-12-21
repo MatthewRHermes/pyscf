@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import functools
+from math import comb
 import numpy as np
+from numpy.polynomial import polynomial as npoly
 from scipy import linalg
 from pyscf.lib import logger
 
@@ -818,6 +821,112 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
 
 
 # --------------------------------------------------------------------------
+# Smooth switching functions of the vW enforcement
+# --------------------------------------------------------------------------
+# TODO(ftMGGA): prototype. Every smoothed switch in the vW clamp and raise
+# below is built from one primitive, the smoothstep of order n,
+#
+#   S_n(x) = 0 for x <= 0, 1 for x >= 1, and in between
+#   S_n(x) = x^(n+1) sum_{k=0}^{n} C(n+k, k) C(2n+1, n-k) (-x)^k,
+#
+# the polynomial of degree 2n+1 whose derivatives through order n are
+# continuous at both ends (S_1 = 3 x^2 - 2 x^3, S_2 = 6 x^5 - 15 x^4 +
+# 10 x^3), and its antiderivative I_n(x) = int_0^x S_n, which is 0 for
+# x <= 0 and x - 1/2 for x >= 1. A single integer n >= 1 (the TUNABLE
+# FT_VW_SMOOTH_ORDER in otfnal.py) makes every switch C^n:
+#
+#   ramp of the clamp's shoulder width in R:  S_n((R - R0) / delta)
+#   smooth maximum:  smax(a, b; e) = b + 2 e I_{n-1}((a - b + e) / (2 e)),
+#     which is >= max(a, b), equal to it where |a - b| >= e, and C^n
+#   smooth ramp of the raise:  g(y; e) = e I_{n-1}(y / e)
+#     = smax(y - e/2, 0; e/2)
+#   clamp:  c(w; a, b) = smin(smax(w, 0; a), 1; b)
+#
+# Larger n gives smoother switches (more continuous derivatives) with
+# steeper slopes in the middle of each switching interval (|S_n'| peaks at
+# ~ sqrt(n)). n = 2 reproduces the C^2 functions this code was first written
+# with, except for the shoulders of the clamp, which were 1 / (1 + y + y^2)
+# and never quite reached the bound (see _vw_clamp_c).
+
+
+@functools.lru_cache(maxsize=None)
+def _smoothstep_coeffs(n):
+    r''' Power-series coefficients (constant term first) of the smoothstep
+    S_n on [0, 1], of its derivative, and of its antiderivative I_n with
+    I_n(0) = 0. '''
+    if int(n) != n or n < 0:
+        raise ValueError('smoothstep order must be a nonnegative integer; '
+                         'got {}'.format(n))
+    n = int(n)
+    c = np.zeros(2 * n + 2)
+    for k in range(n + 1):
+        c[n + 1 + k] = (-1) ** k * comb(n + k, k) * comb(2 * n + 1, n - k)
+    return c, npoly.polyder(c), npoly.polyint(c)
+
+
+def _smoothstep(x, n, antideriv=False):
+    r''' The smoothstep S_n(x) of order n (see the comment block above).
+    The polynomial is only evaluated on [0, 1/2], using
+    S_n(x) = 1 - S_n(1 - x) and I_n(x) = x - 1/2 + I_n(1 - x), so that
+    S_n = 1 and I_n = x - 1/2 exactly for x >= 1, and roundoff stays small
+    for large n.
+
+    Args:
+        x : ndarray
+        n : nonnegative integer
+
+    Kwargs:
+        antideriv : bool
+            if True, return the antiderivative and S_n instead
+
+    Returns:
+        S_n(x), dS_n/dx : ndarrays of the same shape as x
+        or, if antideriv,
+        I_n(x), S_n(x) : ndarrays of the same shape as x
+    '''
+    x = np.asarray(x, dtype=float)
+    c, dc, ic = _smoothstep_coeffs(n)
+    hi = x > 0.5
+    y = np.clip(np.where(hi, 1 - x, x), 0, 0.5)
+    S = npoly.polyval(y, c)
+    S = np.where(hi, 1 - S, S)
+    if not antideriv:
+        dS = npoly.polyval(y, dc)
+        dS = np.where((x <= 0) | (x >= 1), 0.0, dS)
+        return S, dS
+    I = npoly.polyval(y, ic)
+    I = np.where(hi, x - 0.5 + I, I)
+    return I, S
+
+
+def _vw_smax(a, b, e, n):
+    r''' C^n maximum of a and b with smoothing width e > 0,
+    smax(a, b; e) = b + 2 e I_{n-1}((a - b + e) / (2 e)) >= max(a, b),
+    exactly equal to max(a, b) where |a - b| >= e.
+
+    Returns:
+        m, dm/da, dm/db, dm/de : ndarrays of the same shape as a
+    '''
+    a, b, e = np.broadcast_arrays(a, b, e)
+    t = (a - b + e) / (2 * e)
+    I, S = _smoothstep(t, n - 1, antideriv=True)
+    m = np.where(t >= 1, a, np.where(t <= 0, b, b + 2 * e * I))
+    return m, S, 1 - S, S + 2 * (I - t * S)
+
+
+def _vw_ramp_g(y, e, n):
+    r''' C^n ramp g(y; e) = e I_{n-1}(y / e) = smax(y - e/2, 0; e/2): 0 for
+    y <= 0, y - e/2 for y >= e.
+
+    Returns:
+        g, dg/dy, dg/de : ndarrays of the same shape as y
+    '''
+    t = y / e
+    I, S = _smoothstep(t, n - 1, antideriv=True)
+    return e * I, S, I - t * S
+
+
+# --------------------------------------------------------------------------
 # vW clamp of tau_zeta
 # --------------------------------------------------------------------------
 # TODO(ftMGGA): prototype. The clamp is applied as part of the
@@ -839,21 +948,26 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
 # tMGGAs, w = (1 + zeta) / 2. The fully-translated tau_zeta^ft (see
 # _get_tau_Rt) gives some w^ft, which can lie outside [0,1]. The clamp
 # replaces it by w = c(w^ft), where c maps into [0,1], is the identity on
-# [a, 1-b], and bends over smoothly into "shoulders" outside that interval:
+# [a, 1-b], and bends over smoothly into "shoulders" which reach the bounds
+# exactly at w = -a and w = 1 + b:
 #
+#   c(w; a, b) = smin(smax(w, 0; a), 1; b),
 #   a = eps(R) (1 + zeta) / 2,    b = eps(R) (1 - zeta) / 2,
-#   eps(R) = eps_max S((R - R0) / delta).
+#   eps(R) = eps_min + (eps_max - eps_min) S_n((R - R0) / delta),
 #
-# Since S = 0 below R0, c is the hard clip min(max(w,0),1) for R <= R0.
-# That keeps single determinants exact there: they always have 0 <= w <= 1,
-# and one-orbital spin densities sit exactly on w = 0 or 1, so no smooth c
-# could be exact for them. Inside the smoothing window, single-determinant
-# exactness is already given up, so c is smooth (C^2) there. For R >= R1,
-# zeta = 0 and w^ft = 1/2, so the clamp never acts.
+# with smax, smin and S_n as in the section "Smooth switching functions"
+# above. With eps_min = 0, S_n = 0 below R0, and c is the hard clip
+# min(max(w,0),1) for R <= R0. That keeps single determinants exact there:
+# they always have 0 <= w <= 1, and one-orbital spin densities sit exactly
+# on w = 0 or 1, so no smooth c could be exact for them. Inside the
+# smoothing window, single-determinant exactness is already given up, so c
+# is smooth (C^n) there. For R >= R1, zeta = 0 and w^ft = 1/2, so the clamp
+# never acts.
 #
-# The ramp S and the shoulder phi below are the TUNABLE SHAPE FUNCTIONS.
-# The tunable numbers (eps_max, delta) are attributes of ftransfnal; see
-# FT_VW_EPS_MAX and FT_VW_DELTA in otfnal.py. A further choice is how the
+# The tunable numbers (eps_max, delta, eps_min, and the order n of the
+# switching functions) are attributes of ftransfnal; see FT_VW_EPS_MAX,
+# FT_VW_DELTA, FT_VW_EPS_MIN and FT_VW_SMOOTH_ORDER in otfnal.py. A further
+# choice is how the
 # shoulder widths a and b scale with zeta: in proportion to the tMGGA share
 # of each spin's slack, (1 +- zeta) / 2, which keeps the tMGGA point
 # w = (1 + zeta) / 2 inside [a, 1-b] even as zeta -> 1. Constant widths
@@ -866,7 +980,7 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
 # rho_b^t). One-orbital beta densities there sit at w = 1 within roundoff,
 # so the clip's kink matters; see clip_tol in _vw_clamp_c.
 #
-# Where the clamp saturates (c' -> 0), tau_zeta no longer depends on
+# Where the clamp saturates (c' = 0), tau_zeta no longer depends on
 # tau_R~, and so not on tau_Pi either: the off-top information is switched
 # off exactly where it would give unphysical kinetic energy densities.
 #
@@ -875,93 +989,61 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
 # unclamped tau_zeta^ft is kept, and _vw_clamp_tau_zeta reports them.
 
 
-def _vw_ramp(x):
-    r''' TUNABLE SHAPE FUNCTION. The ramp S(x) by which the shoulder width
-    eps = eps_max S((R - R0) / delta) of the vW clamp rises from 0 at R0.
-    Any S with S = 0 for x <= 0, S = 1 for x >= 1, and continuous first and
-    second derivatives at both ends will do; this is the quintic smoothstep
-    S(x) = 6 x^5 - 15 x^4 + 10 x^3.
+def _vw_clamp_side(w, a, n, clip_tol):
+    r''' One side of the vW clamp: smax(w, 0; a) where a > 0, and the hard
+    clip max(w, 0) where a <= 0, the latter applied only for w < -clip_tol
+    (see _vw_clamp_c).
 
     Returns:
-        S, dS/dx : ndarrays of the same shape as x
-    '''
-    x = np.clip(x, 0, 1)
-    S = x * x * x * (10 + x * (-15 + 6 * x))
-    dS = 30 * x * x * (1 - x) * (1 - x)
-    return S, dS
-
-
-def _vw_shoulder(y):
-    r''' TUNABLE SHAPE FUNCTION. The shoulder phi(y), y >= 0, of the vW
-    clamp: below the identity region [a, 1-b], c(w) = a phi((a - w) / a),
-    and above it, c(w) = 1 - b phi((w - 1 + b) / b). Any phi which is
-    monotonically decreasing, positive, tends to 0 as y -> infinity, and
-    has phi(0) = 1, phi'(0) = -1, phi''(0) = 0 (so that c is C^2 at the
-    joins) will do. This one, 1 / (1 + y + y^2), is cheap; it decays only
-    like 1 / y^2, so points far beyond the bound stay slightly inside it
-    rather than reaching it.
-
-    Returns:
-        phi, dphi/dy : ndarrays of the same shape as y
-    '''
-    d = 1 + y + y * y
-    phi = 1 / d
-    dphi = -(1 + 2 * y) * phi * phi
-    return phi, dphi
-
-
-def _vw_clamp_c(w, a, b, clip_tol=1e-8):
-    r''' The clamp c(w; a, b) of the vW slack share w into [0,1]: identity on
-    [a, 1-b] (inclusive) and shoulders _vw_shoulder outside it. Where a = 0
-    (b = 0), the lower (upper) side is a hard clip, with zero derivatives
-    outside [0,1]. One-orbital spin densities sit exactly on w = 0 or 1, so
-    which side of the kink they land on is decided by roundoff error. To
-    keep the derivative from depending on that, the hard clip is applied
-    only beyond [-clip_tol, 1+clip_tol]; within that margin c(w) = w, which
-    violates the vW bound by at most clip_tol times the total slack.
-
-    Returns:
-        c, dc/dw, dc/da, dc/db : ndarrays of the same shape as w
+        c, dc/dw, dc/da : ndarrays of the same shape as w
     '''
     c = w.copy()
     cw = np.ones_like(w)
     ca = np.zeros_like(w)
-    cb = np.zeros_like(w)
-    # lower side
-    lo = w < a
-    hard = (w < -clip_tol) & (a <= 0)
-    lo &= (a > 0) | hard
+    soft = (a > 0) & (w < a)
+    if np.any(soft):
+        ws = w[soft]
+        m, mw, _, me = _vw_smax(ws, np.zeros_like(ws), a[soft], n)
+        c[soft], cw[soft], ca[soft] = m, mw, me
+    hard = (a <= 0) & (w < -clip_tol)
     c[hard] = 0
     cw[hard] = 0
-    soft = lo & (a > 0)
-    if np.any(soft):
-        aa = a[soft]
-        y = (aa - w[soft]) / aa
-        phi, dphi = _vw_shoulder(y)
-        c[soft] = aa * phi
-        cw[soft] = -dphi
-        ca[soft] = phi + dphi * (1 - y)
-    # upper side
-    hi = w > 1 - b
-    hard = (w > 1 + clip_tol) & (b <= 0)
-    hi &= (b > 0) | hard
-    c[hard] = 1
-    cw[hard] = 0
-    soft = hi & (b > 0)
-    if np.any(soft):
-        bb = b[soft]
-        y = (w[soft] - 1 + bb) / bb
-        phi, dphi = _vw_shoulder(y)
-        c[soft] = 1 - bb * phi
-        cw[soft] = -dphi
-        cb[soft] = -phi - dphi * (1 - y)
+    return c, cw, ca
+
+
+def _vw_clamp_c(w, a, b, n=2, clip_tol=1e-8):
+    r''' The clamp c(w; a, b) = smin(smax(w, 0; a), 1; b) of the vW slack
+    share w into [0,1] (see the comment block above): identity on [a, 1-b]
+    (inclusive), C^n shoulders which reach 0 exactly at w = -a and 1
+    exactly at w = 1 + b, and constant beyond. Where a = 0 (b = 0), the
+    lower (upper) side is a hard clip, with zero derivatives outside [0,1].
+    One-orbital spin densities sit exactly on w = 0 or 1, so which side of
+    the kink they land on is decided by roundoff error. To keep the
+    derivative from depending on that, the hard clip is applied only beyond
+    [-clip_tol, 1+clip_tol]; within that margin c(w) = w, which violates the
+    vW bound by at most clip_tol times the total slack.
+
+    Returns:
+        c, dc/dw, dc/da, dc/db : ndarrays of the same shape as w
+    '''
+    c, cw, ca = _vw_clamp_side(w, a, n, clip_tol)
+    cb = np.zeros_like(w)
+    # upper side, smin(x, 1; b) = 1 - smax(1 - x, 0; b), only where it acts
+    # (so that c = w exactly in the identity region)
+    up = ((b > 0) & (1 - c < b)) | ((b <= 0) & (c > 1 + clip_tol))
+    if np.any(up):
+        u, uy, ub = _vw_clamp_side(1 - c[up], b[up], n, clip_tol)
+        c[up] = 1 - u
+        cw[up] *= uy
+        ca[up] *= uy
+        cb[up] = -ub
     return c, cw, ca, cb
 
 
 _VW_CLAMP_VARS = ('rho', 'R', 'srr', 'sRR', 'tau', 'tau_Rt')
 
 def _vw_clamp_tau_zeta(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta,
-                       R0, deriv=False, tol=1e-12, eps_min=0.0):
+                       R0, deriv=False, tol=1e-12, eps_min=0.0, order=2):
     r''' Clamp tau_zeta so that both translated spin kinetic energy
     densities satisfy the von Weizsaecker bound (see the comment block
     above). Everything is evaluated pointwise at s = 0, from variables of
@@ -995,9 +1077,12 @@ def _vw_clamp_tau_zeta(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta,
         eps_min : float
             floor of the shoulder width, eps = eps_min + (eps_max - eps_min)
             S((R - R0) / delta). The default 0 gives the hard clip below R0;
-            any eps_min > 0 makes the clamp formally C^2 everywhere at the
+            any eps_min > 0 makes the clamp formally C^n everywhere at the
             cost of an O(eps_min) error for single determinants that sit on
             the bound (see FT_VW_EPS_MIN in otfnal.py)
+        order : integer >= 1
+            order n of the smooth switching functions (see
+            FT_VW_SMOOTH_ORDER in otfnal.py)
 
     Returns:
         tau_zeta : ndarray of shape (ngrids)
@@ -1034,13 +1119,13 @@ def _vw_clamp_tau_zeta(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta,
     z_, z1_, z2_, omz2_, tft_ = (v[ok] for v in (z, z1, z2, omz2, tft))
     tref = -z_ * q_ / 4
     w = (1 + z_) / 2 + (tft_ - tref) / (2 * X_)
-    S, dS = _vw_ramp((R_ - R0) / delta)
+    S, dS = _smoothstep((R_ - R0) / delta, order)
     eps = eps_min + (eps_max - eps_min) * S
     # Shoulder widths in proportion to each spin's tMGGA share (TUNABLE
     # CHOICE; see the comment block above)
     a = eps * (1 + z_) / 2
     b = eps * (1 - z_) / 2
-    c, cw, ca, cb = _vw_clamp_c(w, a, b)
+    c, cw, ca, cb = _vw_clamp_c(w, a, b, n=order)
     G = 2 * c - 1 - z_
     tz[ok] = tref + X_ * G
     if not deriv:
@@ -1114,9 +1199,10 @@ def _vw_clamp_tau_zeta(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta,
 #
 #   dT = smax(k_a g(-s_a) + k_b g(-s_b), eta tau - Sigma)
 #
-# where g(y) is a C^2 ramp, 0 for y <= 0 and y - e/2 for y >= e (e = eta
-# tau), and smax is a C^2 maximum that differs from max only where its
-# arguments are within e of each other. Feasible points with Sigma >= 2 e
+# where g(y) is a C^n ramp, 0 for y <= 0 and y - e/2 for y >= e (e = eta
+# tau), and smax is a C^n maximum that differs from max only where its
+# arguments are within e of each other (see the section "Smooth switching
+# functions" above). Feasible points with Sigma >= 2 e
 # are therefore not raised at all. As eta -> 0 this is the T component of
 # the weighted projection wherever at most one bound is violated; where
 # both are (which needs Sigma < 0), it raises T by the sum of the two face
@@ -1138,53 +1224,8 @@ def _vw_clamp_tau_zeta(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta,
 # otfnal.py.
 
 
-def _vw_sabs(d, e):
-    r''' C^2 absolute value with compact support of the smoothing: |d| for
-    |d| >= e, and the quartic -d^4/(8 e^3) + 3 d^2/(4 e) + 3 e/8 >= |d| inside.
-
-    Returns:
-        f, df/dd, df/de : ndarrays of the same shape as d
-    '''
-    f = np.abs(d)
-    fd = np.sign(d)
-    fe = np.zeros_like(d)
-    inside = np.abs(d) < e
-    if np.any(inside):
-        dd, ee = d[inside], e[inside]
-        u = dd / ee
-        f[inside] = ee * (-u ** 4 / 8 + 3 * u * u / 4 + 3 / 8)
-        fd[inside] = -u ** 3 / 2 + 3 * u / 2
-        fe[inside] = 3 * u ** 4 / 8 - 3 * u * u / 4 + 3 / 8
-    return f, fd, fe
-
-
-def _vw_ramp_g(y, e):
-    r''' C^2 ramp g(y; e) = e h(y / e) with h(t) = 0 for t <= 0,
-    t^3 - t^4 / 2 for 0 < t < 1, and t - 1/2 for t >= 1. Exactly 0 for y <= 0.
-
-    Returns:
-        g, dg/dy, dg/de : ndarrays of the same shape as y
-    '''
-    t = np.clip(y / e, 0, None)
-    lin = t >= 1
-    h = np.where(lin, t - 0.5, t ** 3 - t ** 4 / 2)
-    hp = np.where(lin, 1.0, 3 * t * t - 2 * t ** 3)
-    return e * h, hp, h - t * hp
-
-
-def _vw_smax(a, b, e):
-    r''' C^2 maximum of a and b, (a + b + _vw_sabs(a - b, e)) / 2 >= max(a, b),
-    equal to max(a, b) where |a - b| >= e.
-
-    Returns:
-        m, dm/da, dm/db, dm/de : ndarrays of the same shape as a
-    '''
-    f, fd, fe = _vw_sabs(a - b, e)
-    return (a + b + f) / 2, (1 + fd) / 2, (1 - fd) / 2, fe / 2
-
-
 def _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta, deriv=False,
-                  tol=1e-12):
+                  tol=1e-12, order=2):
     r''' The raise dT = tau~ - tau of the spin-summed kinetic energy density
     (see the comment block above), from the variables of the list
     (rho, R~, srr, srR~, sR~R~, tau, tau_R~) at s = 0.
@@ -1201,6 +1242,9 @@ def _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta, deriv=False,
             if True, also return the partial derivatives of dT
         tol : float
             no raise where 1 - zeta^2 <= tol or tau <= 0
+        order : integer >= 1
+            order n of the smooth switching functions (see
+            FT_VW_SMOOTH_ORDER in otfnal.py)
 
     Returns:
         dT : ndarray of shape (ngrids)
@@ -1258,12 +1302,12 @@ def _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta, deriv=False,
     cA = e - su - sd
     dcA = de - dsu - dsd
     if eta > 0:
-        gu, gu_y, gu_e = _vw_ramp_g(-su, e)
-        gd, gd_y, gd_e = _vw_ramp_g(-sd, e)
+        gu, gu_y, gu_e = _vw_ramp_g(-su, e, order)
+        gd, gd_y, gd_e = _vw_ramp_g(-sd, e, order)
         cF = ku * gu + kd * gd
         dcF = (-ku * gu_y * dsu + gu * dku * dz + ku * gu_e * de
                - kd * gd_y * dsd + gd * dkd * dz + kd * gd_e * de)
-        m3, aF, bA, eM = _vw_smax(cF, cA, e)
+        m3, aF, bA, eM = _vw_smax(cF, cA, e, order)
         dm3 = aF * dcF + bA * dcA + eM * de
     else:
         gu, gd = np.maximum(-su, 0), np.maximum(-sd, 0)
@@ -1281,10 +1325,12 @@ def _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta, deriv=False,
 
 
 def _vw_enforce(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta, R0,
-                rw=None, eta=0.0, eps_min=0.0, deriv=False):
+                rw=None, eta=0.0, eps_min=0.0, order=2, deriv=False):
     r''' Enforce both vW bounds on the fully-translated spin kinetic energy
     densities: raise tau (if rw is not None; see _vw_raise_tau), then clamp
-    tau_zeta at the raised tau (see _vw_clamp_tau_zeta).
+    tau_zeta at the raised tau (see _vw_clamp_tau_zeta). All smooth
+    switching functions are of order n = order >= 1 (see FT_VW_SMOOTH_ORDER
+    in otfnal.py).
 
     Returns:
         tau_zeta, tau_t : ndarrays of shape (ngrids)
@@ -1293,18 +1339,23 @@ def _vw_enforce(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta, R0,
         dtau_zeta, dtau_t : dicts of ndarrays of shape (ngrids); only if
             deriv; total partial derivatives wrt _VW_CLAMP_VARS
     '''
+    if int(order) != order or order < 1:
+        raise ValueError('vW smoothing order must be an integer >= 1; got '
+                         '{}'.format(order))
     ddT = {v: np.zeros_like(tau) for v in _VW_CLAMP_VARS}
     if rw is None:
         dT = np.zeros_like(tau)
     else:
         if deriv:
             dT, ddT = _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw,
-                                    eta, deriv=True)
+                                    eta, deriv=True, order=order)
         else:
-            dT = _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta)
+            dT = _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta,
+                               order=order)
     tau_t = tau + dT
     out = _vw_clamp_tau_zeta(rho, R, srr, sRR, tau_t, tau_Rt, zeta, eps_max,
-                             delta, R0, deriv=deriv, eps_min=eps_min)
+                             delta, R0, deriv=deriv, eps_min=eps_min,
+                             order=order)
     if not deriv:
         return out[0], tau_t, out[1]
     tz, skipped, dtz = out

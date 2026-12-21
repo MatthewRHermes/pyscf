@@ -180,19 +180,22 @@ class KnownValues(unittest.TestCase):
         x = [rng.standard_normal(ngrid) for i in range(7)]
         vr, vP = tfnal_derivs._unpack_sigma_vector(ot.jT_op(x, rho, Pi),
             deriv1=rho_tot[1:4], deriv2=Pi[1:4])
-        def xdot(rho_t):
+        def xdot(rho_t, absval=False):
             vals = [rho_t[0, 0], rho_t[1, 0],
                     (rho_t[0, 1:4] * rho_t[0, 1:4]).sum(0),
                     (rho_t[0, 1:4] * rho_t[1, 1:4]).sum(0),
                     (rho_t[1, 1:4] * rho_t[1, 1:4]).sum(0),
                     rho_t[0, 4], rho_t[1, 4]]
+            if absval:
+                return sum(np.abs(xi * v) for xi, v in zip(x, vals))
             return sum(xi * v for xi, v in zip(x, vals))
         # Only test value and kinetic rows; gradient rows have ~0 components
         # where finite differences are uninformative
         for kind, row in (('rho', 0), ('rho', 4), ('Pi', 0), ('Pi', 4)):
             base = rho_tot[row] if kind == 'rho' else Pi[row]
             num = []
-            f0 = xdot(ot.get_rho_translated(Pi, rho))
+            rho_t0 = ot.get_rho_translated(Pi, rho)
+            f0, f0_abs = xdot(rho_t0), xdot(rho_t0, absval=True)
             for h in (1e-5, 1e-6):
                 d = h * np.maximum(np.abs(base), step_floor)
                 r1, r2, P1, P2 = rho.copy(), rho.copy(), Pi.copy(), Pi.copy()
@@ -207,6 +210,12 @@ class KnownValues(unittest.TestCase):
                 num.append((fp - fm) / (2 * d))
             fwd, bwd = (fp - f0) / d, (f0 - fm) / d
             ana = (vr if kind == 'rho' else vP)[row]
+            # Roundoff floor of the central difference with the smaller step,
+            # which is added to the allowed error: where the step barely
+            # changes the result (e.g., near zeta = 1, where tau_R~ ~ tau_Pi
+            # / rho^2 with tiny tau_Pi and the clamp is nearly saturated),
+            # fp - fm is resolved only to a few ulps of f.
+            noise = 10 * np.finfo(float).eps * f0_abs / d
             scale = np.maximum(np.abs(ana), np.abs(num[1])) + abs_tol
             kink_scale = np.maximum(np.abs(fwd), np.abs(bwd)) + abs_tol
             # Exclude points where the finite difference is not converged
@@ -215,9 +224,10 @@ class KnownValues(unittest.TestCase):
             # converges to the mean of the one-sided slopes (e.g., the hard
             # clip of the vW clamp at one-orbital spin densities)
             idx = ((rho_tot[0] > 1e-6) & (1 - zeta >= zeta_margin)
-                   & (np.abs(num[0] - num[1]) < 1e-4 * scale)
-                   & (np.abs(fwd - bwd) < 1e-4 * kink_scale))
-            rel = np.abs(num[1] - ana)[idx] / scale[idx] / tol[idx]
+                   & (np.abs(num[0] - num[1]) < 1e-4 * scale + noise)
+                   & (np.abs(fwd - bwd) < 1e-4 * kink_scale + 2 * noise))
+            err = np.maximum(np.abs(num[1] - ana) - noise, 0)
+            rel = err[idx] / scale[idx] / tol[idx]
             with self.subTest(kind=kind, row=row):
                 self.assertGreater(np.count_nonzero(idx),
                                    min_frac * rho.shape[-1])

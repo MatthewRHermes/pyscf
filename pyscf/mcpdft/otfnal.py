@@ -1143,25 +1143,16 @@ class ftransfnal (transfnal):
         (rho, Pi, |rho'|^2, rho'.Pi', |Pi'|^2, tau, tau_Pi) '''
         ngrid = rho.shape[-1]
         jTx = np.zeros ((7,ngrid), dtype=x[0].dtype)
-        rho_s, rho = rho, rho.sum (0)
+        rho = rho.sum (0)
         assert (rho.shape[0] == 5), rho.shape
         assert (Pi.shape[0] == 5), Pi.shape
         R = self.get_ratio (Pi[0:4,:], rho[0:4,:]/2)
         zeta = self.get_zeta (R[0], fn_deriv=3)
-        # vW enforcement: x wrt the enforced -> x wrt the unclamped
-        # translated densities, plus a part wrt R
-        vw_clamp = self._vw_clamp_params ()
-        if vw_clamp is not None:
-            rho_t = self._get_rho_translated_unclamped (Pi, rho_s)
-            x, xR = tfnal_derivs._vw_clamp_jT_op (x, rho_t, R[0], **vw_clamp)
-            idx = rho[0] > 1e-15
-            r = rho[0,idx]
-            jTx[0,idx] -= 2 * xR[idx] * R[0,idx] / r
-            jTx[1,idx] += 4 * xR[idx] / (r * r)
-        jTx[:2] += tfnal_derivs._gentLDA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:2] = tfnal_derivs._gentLDA_jT_op (x, rho, Pi, R, zeta)
         jTx[:3] += tfnal_derivs._tGGA_jT_op (x, rho, Pi, R, zeta)
         jTx[:5] += tfnal_derivs._ftGGA_jT_op (x, rho, Pi, R, zeta)
-        jTx[:] += tfnal_derivs._ftMGGA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:] += tfnal_derivs._ftMGGA_jT_op (x, rho, Pi, R, zeta,
+            vw_clamp=self._vw_clamp_params ())
         return jTx
 
     # See tfnal_derivs._libxc_mgga_chain_rule

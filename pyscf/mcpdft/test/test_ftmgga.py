@@ -327,54 +327,44 @@ class KnownValues(unittest.TestCase):
                     self.assertGreater(np.count_nonzero(conv), 0.9 * len(conv))
                     self.assertLess(err.max(), 1e-6)
 
-    def test_vw_clamp_tau_partials(self):
-        # Chain rule from the translated spin densities to the slacks
-        ot = mcpdft.otfnal.get_transfnal(lih.mol, 'ftM06L')
+    def test_vw_slacks_zeta(self):
+        # The vW terms and slacks in the (rho, zeta, srr, srz, szz, tau,
+        # tau_zeta) list used by the Jacobian equal those from the spin
+        # densities used by the forward translation, and their partials are
+        # right
         rng = np.random.default_rng(6)
         n = 4000
-        rho_t = np.empty((2, 5, n))
-        rho_t[:, 0] = rng.uniform(0.05, 1, (2, n))
-        rho_t[:, 1:4] = rng.uniform(-0.3, 0.3, (2, 3, n))
-        sigma = (rho_t[:, 1:4] ** 2).sum(1)
-        rho_t[:, 4] = rng.uniform(0.2, 2, (2, n)) * sigma / (8 * rho_t[:, 0])
-        R = rng.uniform(0.6, 1.2, n)
-        kw = dict(eps_max=0.5, delta=0.1, R0=ot.R0, rw=1.0, eps_min=1e-2,
-                  eta=1e-2)
-        tau_t, skipped, d = tfnal_derivs._vw_clamp_tau(rho_t, R, deriv=True,
-                                                       **kw)
-        self.assertGreater(np.count_nonzero(
-            np.abs(tau_t - rho_t[:, 4]) > 1e-8), 1000)
-        # (rho_a, rho_b, sigma_aa, sigma_bb, tau_a, tau_b, R) as functions of
-        # (rho_t, R); sigma_ss is varied through the x component of the
-        # gradient of spin s
-        def f(rho_t, R):
-            return tfnal_derivs._vw_clamp_tau(rho_t, R, **kw)[0]
-        for i, key in enumerate(tfnal_derivs._VW_SPIN_VARS):
-            num = []
-            for h in (1e-6, 1e-7):
-                rp, rm, Rp, Rm = rho_t.copy(), rho_t.copy(), R.copy(), R.copy()
-                if key == 'R':
-                    Rp += h
-                    Rm -= h
-                    dx = h
-                elif key.startswith('sigma'):
-                    s = 'ab'.index(key[-1])
-                    rp[s, 1] += h
-                    rm[s, 1] -= h
-                    dx = 2 * h * rho_t[s, 1]   # d sigma_ss / d (rho_s)_x
-                else:
-                    s = 'ab'.index(key[-1])
-                    row = 0 if key.startswith('rho') else 4
-                    rp[s, row] += h
-                    rm[s, row] -= h
-                    dx = h
-                num.append((f(rp, Rp) - f(rm, Rm)) / (2 * dx))
-            conv = (np.abs(num[0] - num[1]) < 1e-4 * (1 + np.abs(num[1])))
-            conv &= ~skipped
-            err = np.abs(num[1] - d[:, i])[conv] / (1 + np.abs(d[:, i][conv]))
-            with self.subTest(var=key):
-                self.assertGreater(np.count_nonzero(conv), 0.9 * conv.size)
-                self.assertLess(err.max(), 1e-5)
+        keys = ('rho', 'zeta', 'srr', 'srz', 'szz', 'tau', 'tau_zeta')
+        v = dict(rho=rng.uniform(0.05, 1, n), zeta=rng.uniform(-0.99, 0.99, n),
+                 srr=rng.uniform(0, 0.3, n), srz=rng.uniform(-0.3, 0.3, n),
+                 szz=rng.uniform(0, 2, n), tau=rng.uniform(0.2, 2, n),
+                 tau_zeta=rng.normal(0, 3, n))
+        def f(v):
+            return tfnal_derivs._vw_slacks_zeta(v['rho'], v['zeta'], v['srr'],
+                v['szz'], v['tau'], v['tau_zeta'], srz=v['srz'])
+        sl, ds, dvw, vw = f(v)
+        r, z = v['rho'], v['zeta']
+        tau_m = r * v['tau_zeta'] + z * v['tau'] + v['srz'] / 4
+        for i, sgn in enumerate((1, -1)):
+            p = 1 + sgn * z
+            sigma_ss = (p * p * v['srr'] + 2 * sgn * r * p * v['srz']
+                        + r * r * v['szz']) / 4
+            vw_ref = sigma_ss / (4 * r * p)
+            tau_s = (v['tau'] + sgn * tau_m) / 2
+            with self.subTest(spin=i, check='values'):
+                self.assertLess(np.abs(vw[i] - vw_ref).max(), 1e-12)
+                self.assertLess(np.abs(sl[i] - (tau_s - vw_ref)).max(), 1e-12)
+        for j, key in enumerate(keys):
+            h = 1e-6
+            p, m = dict(v), dict(v)
+            p[key] = v[key] + h
+            m[key] = v[key] - h
+            fp, fm = f(p), f(m)
+            for out, d, lbl in ((0, ds, 's'), (3, dvw, 'vw')):
+                num = (fp[out] - fm[out]) / (2 * h)
+                with self.subTest(var=key, out=lbl):
+                    err = np.abs(num - d[:, j]) / (1 + np.abs(num))
+                    self.assertLess(err.max(), 1e-7)
 
     def test_vw_clamp_bounds(self):
         mc = mcpdft.CASSCF(lih_trip, 'ftM06L', 4, (3, 1), grids_level=1)

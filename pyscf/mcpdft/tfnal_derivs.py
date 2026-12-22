@@ -685,15 +685,17 @@ def _ftMGGA_jT_op_m2z(x, rho, zeta, tau_zeta):
 
 
 def _ftMGGA_jT_op_z2R(x, zeta, srR, sRR, tau_Rt):
-    # rho,zeta -> rho,R~ step of _ftMGGA_jT_op below. Only the terms which
-    # are not already in _ftGGA_jT_op_z2R; i.e., x[2] = x[4] = 0
-    # zeta = Z(R), srz = Z' srR, tau_zeta = Z' tau_R~ + Z'' sRR / 8
+    # rho,zeta -> rho,R~ step of _ftMGGA_jT_op below
+    # zeta = Z(R), srz = Z' srR, szz = Z'^2 sRR,
+    # tau_zeta = Z' tau_R~ + Z'' sRR / 8
     jTx = np.zeros_like(x)
     jTx[0] = x[0]
     jTx[1] = (x[1] * zeta[1] + x[3] * srR * zeta[2]
+              + 2 * x[4] * sRR * zeta[1] * zeta[2]
               + x[6] * (zeta[2] * tau_Rt + zeta[3] * sRR / 8))
+    jTx[2] = x[2]
     jTx[3] = x[3] * zeta[1]
-    jTx[4] = x[6] * zeta[2] / 8
+    jTx[4] = x[4] * zeta[1] * zeta[1] + x[6] * zeta[2] / 8
     jTx[5] = x[5]
     jTx[6] = x[6] * zeta[1]
     return jTx
@@ -722,7 +724,7 @@ def _ftMGGA_jT_op_R2Pi(x, rho, Pi, R, srr, srP, sPP):
     return jTx
 
 
-def _ftMGGA_jT_op(x, rho, Pi, R, zeta):
+def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
     # On a grid, evaluate the contribution to the matrix-vector product
     # of the transpose of the Jacobian
     #     d(ttau?)                         [fictitious kinetic densities]
@@ -731,9 +733,9 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta):
     # with a vector x_(ttau?), for fully-translated meta-GGAs, where
     #   ttau? = (tau +- tau_m~) / 2
     #   tau_m~ = zeta tau + rho tau_zeta + sigma_rho,zeta / 4
-    # (see ftransfnal.get_rho_translated), without the vW enforcement (whose
-    # transposed Jacobian, _vw_clamp_jT_op, is applied to x beforehand). The
-    # variable lists of the intermediate steps are
+    # (see ftransfnal.get_rho_translated), followed by the vW enforcement
+    # (if vw_clamp is not None). The variable lists of the intermediate steps
+    # are
     #   (rho, m, srr, srm, smm, tau, tau_m) ->
     #   (rho, zeta, srr, srz, szz, tau, tau_zeta) ->
     #   (rho, R~, srr, srR~, sR~R~, tau, tau_R~) ->
@@ -746,6 +748,7 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta):
     #   Pi : ndarray of shape (5, ngrids): Pi, Pi', tau_Pi
     #   R : ndarray of shape (4, ngrids): R and R'
     #   zeta : ndarray of shape (4, ngrids): zeta, dzeta/dR, ...
+    #   vw_clamp : None, or dict of keyword arguments of _vw_clamp_slacks
     # Returns: ndarray of shape (7, ngrids)
 
     # ab -> cs step
@@ -764,8 +767,33 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta):
     # cs -> rho,zeta step
     jTx = _ftMGGA_jT_op_m2z((xc, xm), rho, zeta, tau_zeta)
 
-    # rho,zeta -> rho,R~ step
+    # vW enforcement: where it applies, tau_s^t -> tau_W,s + s~_s replaces
+    # the cs -> rho,zeta step, with the vW terms tau_W,s and the slacks s_s
+    # written in the (rho, zeta, ...) list (see _vw_slacks_zeta). Replacing
+    # rather than correcting keeps the tau and tau_zeta rows exactly zero
+    # where the clamp saturates.
+    xR = 0
+    if vw_clamp is not None:
+        z = zeta[0]
+        idx = (rho[0] > 1e-15) & (1 - z * z > vw_clamp.get('tol', 1e-12))
+        sl, ds, dvw = _vw_slacks_zeta(rho[0, idx], z[idx], srr[idx],
+            zeta[1, idx] ** 2 * sRR[idx], rho[4, idx], tau_zeta[idx])
+        dsa, dsb = _vw_clamp_slacks(sl[0], sl[1], z[idx], R[0, idx],
+                                    rho[4, idx], deriv=True, **vw_clamp)[3:]
+        xa, xb = x[5][idx], x[6][idx]
+        u = xa * dsa + xb * dsb     # wrt (sa, sb, zeta, R, tau)
+        # (paired by spin so that they cancel exactly where the clamp is
+        # the identity, u = (xa, xb, 0, 0, 0))
+        jTx[:, idx] = ((xa * dvw[0] + u[0] * ds[0])
+                       + (xb * dvw[1] + u[1] * ds[1]))
+        jTx[1, idx] += u[2]
+        jTx[5, idx] += u[4]
+        xR = np.zeros_like(xc)
+        xR[idx] = u[3]
+
+    # rho,zeta -> rho,R~ step (R~ = R at s = 0)
     jTx = _ftMGGA_jT_op_z2R(jTx, zeta, srR, sRR, tau_Rt)
+    jTx[1] += xR
 
     # rho,R~ -> rho,Pi step
     jTx = _ftMGGA_jT_op_R2Pi(jTx, rho, Pi, R, srr, srP, sPP)
@@ -1181,26 +1209,80 @@ def _vw_clamp_slacks(sa, sb, zeta, R, tau, eps_max, delta, R0, rw=None,
             dS = ddT[:, ok]
             dS[0] += 1
             dS[1] += 1
-            dw = (dsa_t[:, ok] - w * dS) / S_
             deps = (eps_max - eps_min) * dSn / delta   # d eps / d R
-            dc = cw * dw
-            dc[2] += (ca - cb) * eps / 2
-            dc[3] += (ca * zp_ + cb * zm_) * deps / 2
-            dsa_t[:, ok] = dS * c + S_ * dc
-            dsb_t[:, ok] = dS - dsa_t[:, ok]
+            # d(S c(w)) with w = s_a^raised / S, arranged so that it is
+            # exact in the identity (c = w, c' = 1) and saturated (c' = 0)
+            # regions of the clamp
+            dsa = cw * dsa_t[:, ok] + (c - cw * w) * dS
+            dsa[2] += S_ * (ca - cb) * eps / 2
+            dsa[3] += S_ * (ca * zp_ + cb * zm_) * deps / 2
+            dsa_t[:, ok] = dsa
+            dsb_t[:, ok] = dS - dsa
     if not deriv:
         return sa_t, sb_t, skipped
     return sa_t, sb_t, skipped, dsa_t, dsb_t
 
 
-# Variables of the rows of the derivative array of _vw_clamp_tau
-_VW_SPIN_VARS = ('rho_a', 'rho_b', 'sigma_aa', 'sigma_bb', 'tau_a', 'tau_b',
-                 'R')
+def _vw_slacks_zeta(rho, zeta, srr, szz, tau, tau_zeta, srz=None):
+    r''' The vW terms tau_W,s = sigma_ss^t / (8 rho_s^t) and slacks
+    s_s = tau_s^t - tau_W,s of the unclamped translated spin densities,
+    written in the (rho, zeta, srr, srz, szz, tau, tau_zeta) list of
+    _ftMGGA_jT_op:
+
+    tau_W,s = (1 +- zeta) srr / (16 rho) +- srz / 8
+              + rho szz / (16 (1 +- zeta))
+    s_s = (1 +- zeta) (tau - tau_W) / 2 +- rho tau_zeta / 2
+          - rho szz / (16 (1 +- zeta)),     tau_W = srr / (8 rho)
+
+    This is algebraically the same as computing them from the spin densities
+    (as _vw_clamp_tau does), but their derivatives are better conditioned
+    as zeta -> 1. The slacks do not depend on srz, and the vW terms do not
+    depend on tau or tau_zeta.
+
+    Kwargs:
+        srz : ndarray of shape (n)
+            only needed for the values of tau_W,s
+
+    Returns:
+        s : ndarray of shape (2, n)
+            slacks (s_a, s_b)
+        ds, dvw : ndarrays of shape (2, 7, n)
+            partial derivatives of the slacks and of the vW terms wrt the 7
+            variables of the list
+        vw : ndarray of shape (2, n)
+            vW terms; only if srz is given
+    '''
+    T = tau - srr / (8 * rho)
+    s = np.empty((2,) + rho.shape)
+    vw = np.empty((2,) + rho.shape)
+    ds = np.zeros((2, 7) + rho.shape)
+    dvw = np.zeros((2, 7) + rho.shape)
+    for i, sgn in enumerate((1, -1)):
+        p = 1 + sgn * zeta
+        q = rho * szz / (16 * p)
+        s[i] = p * T / 2 + sgn * rho * tau_zeta / 2 - q
+        ds[i, 0] = p * srr / (16 * rho * rho) + sgn * tau_zeta / 2 - q / rho
+        ds[i, 1] = sgn * (T / 2 + q / p)
+        ds[i, 2] = -p / (16 * rho)
+        ds[i, 4] = -rho / (16 * p)
+        ds[i, 5] = p / 2
+        ds[i, 6] = sgn * rho / 2
+        dvw[i, 0] = -p * srr / (16 * rho * rho) + q / rho
+        dvw[i, 1] = sgn * (srr / (16 * rho) - q / p)
+        dvw[i, 2] = p / (16 * rho)
+        dvw[i, 3] = sgn / 8
+        dvw[i, 4] = rho / (16 * p)
+        if srz is not None:
+            vw[i] = p * srr / (16 * rho) + sgn * srz / 8 + q
+    if srz is None:
+        return s, ds, dvw
+    return s, ds, dvw, vw
 
 
-def _vw_clamp_tau(rho_t, R, deriv=False, tol=1e-12, **kwargs):
+def _vw_clamp_tau(rho_t, R, tol=1e-12, **kwargs):
     r''' Enforce both vW bounds on the unclamped fully-translated spin
-    kinetic energy densities (see the comment block above).
+    kinetic energy densities (see the comment block above). The transposed
+    Jacobian is in _ftMGGA_jT_op.
 
     Args:
         rho_t : ndarray of shape (2, *, ngrids)
@@ -1210,8 +1292,6 @@ def _vw_clamp_tau(rho_t, R, deriv=False, tol=1e-12, **kwargs):
             on-top ratio
 
     Kwargs:
-        deriv : bool
-            if True, also return the partial derivatives
         tol : float
             see _vw_clamp_slacks
         All others are passed to _vw_clamp_slacks
@@ -1221,81 +1301,24 @@ def _vw_clamp_tau(rho_t, R, deriv=False, tol=1e-12, **kwargs):
             enforced translated spin kinetic energy densities
         skipped : ndarray of shape (ngrids) and dtype bool
             where the clamp was not applied, among points with rho > 1e-15
-        dtau_t : ndarray of shape (2, 7, ngrids)
-            only if deriv; partial derivatives of tau_t wrt _VW_SPIN_VARS
     '''
     rs = rho_t[:, 0]
     rho = rs.sum(0)
     tau_t = rho_t[:, -1].copy()
-    ngrid = rho.shape[-1]
-    dtau_t = np.zeros((2, len(_VW_SPIN_VARS), ngrid))
-    dtau_t[0, 4] = dtau_t[1, 5] = 1
     idx = rho > 1e-15
-    zeta = np.zeros(ngrid)
+    zeta = np.zeros_like(rho)
     zeta[idx] = (rs[0, idx] - rs[1, idx]) / rho[idx]
     good = idx & (1 - zeta * zeta > tol)
     skipped = idx & ~good
     if not np.any(good):
-        return (tau_t, skipped, dtau_t) if deriv else (tau_t, skipped)
-    ra, rb, r = rs[0, good], rs[1, good], rho[good]
-    saa, sbb = ((rho_t[:, 1:4, good] ** 2).sum(1))
-    ta, tb = rho_t[0, -1, good], rho_t[1, -1, good]
-    vwa, vwb = saa / (8 * ra), sbb / (8 * rb)
-    out = _vw_clamp_slacks(ta - vwa, tb - vwb, zeta[good], R[good], ta + tb,
-                           deriv=deriv, tol=tol, **kwargs)
-    tau_t[0, good] = vwa + out[0]
-    tau_t[1, good] = vwb + out[1]
-    skipped[good] = out[2]
-    if not deriv:
         return tau_t, skipped
-    # d(sa, sb, zeta, R, tau) / d(_VW_SPIN_VARS)
-    n = len(r)
-    M = np.zeros((len(_VW_SLACK_VARS), len(_VW_SPIN_VARS), n))
-    M[0, 0], M[0, 2], M[0, 4] = vwa / ra, -1 / (8 * ra), 1
-    M[1, 1], M[1, 3], M[1, 5] = vwb / rb, -1 / (8 * rb), 1
-    M[2, 0], M[2, 1] = 2 * rb / (r * r), -2 * ra / (r * r)
-    M[3, 6] = 1
-    M[4, 4] = M[4, 5] = 1
-    # d(sigma_ss / (8 rho_s)) / d(_VW_SPIN_VARS)
-    J = np.zeros((2, len(_VW_SPIN_VARS), n))
-    J[0, 0], J[0, 2] = -vwa / ra, 1 / (8 * ra)
-    J[1, 1], J[1, 3] = -vwb / rb, 1 / (8 * rb)
-    J += np.einsum('skn,kjn->sjn', np.stack(out[3:5]), M)
-    dtau_t[:, :, good] = J
-    return tau_t, skipped, dtau_t
-
-
-def _vw_clamp_jT_op(x, rho_t, R, **kwargs):
-    r''' Multiply the transpose of the Jacobian of the vW enforcement
-    (_vw_clamp_tau) by a vector x.
-
-    Args:
-        x : sequence of 7 ndarrays of shape (ngrids)
-            (vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a,
-            vtau_b) wrt the enforced translated spin densities
-        rho_t : ndarray of shape (2, *, ngrids)
-            unclamped translated spin densities
-        R : ndarray of shape (ngrids)
-            on-top ratio
-
-    Kwargs:
-        passed to _vw_clamp_tau
-
-    Returns:
-        x : list of 7 ndarrays of shape (ngrids)
-            the same, wrt the unclamped translated spin densities
-        xR : ndarray of shape (ngrids)
-            the part wrt R, which the unclamped translation does not see
-    '''
-    dtau_t = _vw_clamp_tau(rho_t, R, deriv=True, **kwargs)[2]
-    y = x[5] * dtau_t[0] + x[6] * dtau_t[1]
-    x = list(x)
-    x[0] = x[0] + y[0]
-    x[1] = x[1] + y[1]
-    x[2] = x[2] + y[2]
-    x[4] = x[4] + y[3]
-    x[5], x[6] = y[4], y[5]
-    return x, y[6]
+    vw = (rho_t[:, 1:4, good] ** 2).sum(1) / (8 * rs[:, good])
+    ta, tb = tau_t[:, good]
+    sa_t, sb_t, skipped[good] = _vw_clamp_slacks(ta - vw[0], tb - vw[1],
+        zeta[good], R[good], ta + tb, tol=tol, **kwargs)
+    tau_t[0, good] = vw[0] + sa_t
+    tau_t[1, good] = vw[1] + sb_t
+    return tau_t, skipped
 
 
 def _libxc_mgga_chain_rule(rho_t, vxc, tau_thresh=1e-20, tau_fixed=None,

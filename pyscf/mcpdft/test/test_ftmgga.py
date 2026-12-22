@@ -303,35 +303,78 @@ class KnownValues(unittest.TestCase):
         # Random inputs, wide shoulders, and large |tau_R~| so that the
         # clamp is active (hard and soft) at many points
         ot = mcpdft.otfnal.get_transfnal(lih.mol, 'ftM06L')
-        rng = np.random.default_rng(1)
-        n = 4000
-        v = dict(rho=rng.uniform(0.05, 1, n), R=rng.uniform(0.6, 1.2, n),
-                 srr=rng.uniform(0, 0.3, n), sRR=rng.uniform(0, 2, n),
-                 tau=rng.uniform(0.2, 2, n), tau_Rt=rng.normal(0, 3, n))
+        v = self._random_slack_inputs(ot, R=(0.6, 1.2))
         kw = dict(eps_max=0.5, delta=0.1, R0=ot.R0)
         def f(v, deriv=False):
-            z = ot.get_zeta(v['R'], fn_deriv=3)
-            return tfnal_derivs._vw_clamp_tau_zeta(v['rho'], v['R'],
-                v['srr'], v['sRR'], v['tau'], v['tau_Rt'], z, deriv=deriv,
-                **kw)
-        tz, skipped, d = f(v, deriv=True)
-        z = ot.get_zeta(v['R'], fn_deriv=3)
-        tft = z[1] * v['tau_Rt'] + z[2] * v['sRR'] / 8
-        self.assertGreater(np.count_nonzero(np.abs(tz - tft) > 1e-8), 1000)
-        for key in tfnal_derivs._VW_CLAMP_VARS:
+            return tfnal_derivs._vw_clamp_slacks(*(v[k] for k in
+                tfnal_derivs._VW_SLACK_VARS), deriv=deriv, **kw)
+        sa_t, sb_t, skipped, dsa, dsb = f(v, deriv=True)
+        self.assertGreater(np.count_nonzero(np.abs(sa_t - v['sa']) > 1e-8),
+                           1000)
+        for i, key in enumerate(tfnal_derivs._VW_SLACK_VARS):
+            for out, d in ((0, dsa[i]), (1, dsb[i])):
+                num = []
+                for h in (1e-5, 1e-6):
+                    p, m = dict(v), dict(v)
+                    p[key] = v[key] + h
+                    m[key] = v[key] - h
+                    num.append((f(p)[out] - f(m)[out]) / (2 * h))
+                # exclude steps across a kink of the hard clip (R < R0)
+                conv = (np.abs(num[0] - num[1]) < 1e-5 * (1 + np.abs(num[1])))
+                conv &= ~skipped
+                err = np.abs(num[1] - d)[conv] / (1 + np.abs(d[conv]))
+                with self.subTest(var=key, out=out):
+                    self.assertGreater(np.count_nonzero(conv), 0.9 * len(conv))
+                    self.assertLess(err.max(), 1e-6)
+
+    def test_vw_clamp_tau_partials(self):
+        # Chain rule from the translated spin densities to the slacks
+        ot = mcpdft.otfnal.get_transfnal(lih.mol, 'ftM06L')
+        rng = np.random.default_rng(6)
+        n = 4000
+        rho_t = np.empty((2, 5, n))
+        rho_t[:, 0] = rng.uniform(0.05, 1, (2, n))
+        rho_t[:, 1:4] = rng.uniform(-0.3, 0.3, (2, 3, n))
+        sigma = (rho_t[:, 1:4] ** 2).sum(1)
+        rho_t[:, 4] = rng.uniform(0.2, 2, (2, n)) * sigma / (8 * rho_t[:, 0])
+        R = rng.uniform(0.6, 1.2, n)
+        kw = dict(eps_max=0.5, delta=0.1, R0=ot.R0, rw=1.0, eps_min=1e-2,
+                  eta=1e-2)
+        tau_t, skipped, d = tfnal_derivs._vw_clamp_tau(rho_t, R, deriv=True,
+                                                       **kw)
+        self.assertGreater(np.count_nonzero(
+            np.abs(tau_t - rho_t[:, 4]) > 1e-8), 1000)
+        # (rho_a, rho_b, sigma_aa, sigma_bb, tau_a, tau_b, R) as functions of
+        # (rho_t, R); sigma_ss is varied through the x component of the
+        # gradient of spin s
+        def f(rho_t, R):
+            return tfnal_derivs._vw_clamp_tau(rho_t, R, **kw)[0]
+        for i, key in enumerate(tfnal_derivs._VW_SPIN_VARS):
             num = []
-            for h in (1e-5, 1e-6):
-                p, m = dict(v), dict(v)
-                p[key] = v[key] + h
-                m[key] = v[key] - h
-                num.append((f(p)[0] - f(m)[0]) / (2 * h))
-            # exclude steps across a kink of the hard clip (R < R0)
-            conv = (np.abs(num[0] - num[1]) < 1e-5 * (1 + np.abs(num[1])))
+            for h in (1e-6, 1e-7):
+                rp, rm, Rp, Rm = rho_t.copy(), rho_t.copy(), R.copy(), R.copy()
+                if key == 'R':
+                    Rp += h
+                    Rm -= h
+                    dx = h
+                elif key.startswith('sigma'):
+                    s = 'ab'.index(key[-1])
+                    rp[s, 1] += h
+                    rm[s, 1] -= h
+                    dx = 2 * h * rho_t[s, 1]   # d sigma_ss / d (rho_s)_x
+                else:
+                    s = 'ab'.index(key[-1])
+                    row = 0 if key.startswith('rho') else 4
+                    rp[s, row] += h
+                    rm[s, row] -= h
+                    dx = h
+                num.append((f(rp, Rp) - f(rm, Rm)) / (2 * dx))
+            conv = (np.abs(num[0] - num[1]) < 1e-4 * (1 + np.abs(num[1])))
             conv &= ~skipped
-            err = np.abs(num[1] - d[key])[conv] / (1 + np.abs(d[key][conv]))
+            err = np.abs(num[1] - d[:, i])[conv] / (1 + np.abs(d[:, i][conv]))
             with self.subTest(var=key):
-                self.assertGreater(np.count_nonzero(conv), 0.9 * n)
-                self.assertLess(err.max(), 1e-6)
+                self.assertGreater(np.count_nonzero(conv), 0.9 * conv.size)
+                self.assertLess(err.max(), 1e-5)
 
     def test_vw_clamp_bounds(self):
         mc = mcpdft.CASSCF(lih_trip, 'ftM06L', 4, (3, 1), grids_level=1)
@@ -362,41 +405,45 @@ class KnownValues(unittest.TestCase):
                 err = np.abs(rho_t[:, 4].sum(0) - rho.sum(0)[4]).max()
                 self.assertLess(err, 1e-12)
 
-    def _random_clamp_inputs(self, n=4000, seed=1):
+    def _random_slack_inputs(self, ot, n=4000, seed=1, R=(0.0, 1.2)):
+        '''Random inputs of tfnal_derivs._vw_clamp_slacks, made from random
+        (rho, R, |rho'|^2, |R'|^2, tau, tau_R~) so that their distribution
+        resembles that of real translated densities (see the section "vW
+        enforcement on the translated spin kinetic energy densities" in
+        tfnal_derivs.py)'''
         rng = np.random.default_rng(seed)
-        return dict(rho=rng.uniform(0.05, 1, n), R=rng.uniform(0.0, 1.2, n),
-                    srr=rng.uniform(0, 0.3, n), sRR=rng.uniform(0, 2, n),
-                    tau=rng.uniform(0.2, 2, n), tau_Rt=rng.normal(0, 3, n))
-
-    @staticmethod
-    def _slacks(v, z, tau_zeta, tau_t):
-        '''vW slacks (s_a, s_b) of the translated spin densities from the
-        (rho, zeta, srr, srz, szz, tau~, tau_zeta) list (see the section
-        "vW clamp of tau_zeta" in tfnal_derivs.py)'''
-        r, zz = v['rho'], z[0]
-        szz = z[1] * z[1] * v['sRR']
-        T = tau_t - v['srr'] / (8 * r)
+        r = rng.uniform(0.05, 1, n)
+        RR = rng.uniform(R[0], R[1], n)
+        srr = rng.uniform(0, 0.3, n)
+        sRR = rng.uniform(0, 2, n)
+        tau = rng.uniform(0.2, 2, n)
+        tau_Rt = rng.normal(0, 3, n)
+        z = ot.get_zeta(RR, fn_deriv=2)
+        tau_zeta = z[1] * tau_Rt + z[2] * sRR / 8
+        szz = z[1] * z[1] * sRR
+        T = tau - srr / (8 * r)
+        zz = z[0]
         sa = (r * tau_zeta + (1 + zz) * T - r * szz / (8 * (1 + zz))) / 2
         sb = (-r * tau_zeta + (1 - zz) * T - r * szz / (8 * (1 - zz))) / 2
-        return sa, sb
+        return dict(sa=sa, sb=sb, zeta=zz, R=RR, tau=tau)
 
     def test_vw_raise_partials(self):
         ot = mcpdft.otfnal.get_transfnal(lih.mol, 'ftM06L')
-        v = self._random_clamp_inputs()
+        v = self._random_slack_inputs(ot)
         for rw, tol in ((0.0, 1e-5), (1.0, 1e-5), (10.0, 1e-5),
                         (np.inf, 1e-3)):
             kw = dict(eps_max=0.5, delta=0.1, R0=ot.R0, eps_min=1e-2, rw=rw,
                       eta=1e-2)
             def f(v, deriv=False):
-                z = ot.get_zeta(v['R'], fn_deriv=3)
-                return tfnal_derivs._vw_enforce(v['rho'], v['R'], v['srr'],
-                    v['sRR'], v['tau'], v['tau_Rt'], z, deriv=deriv, **kw)
-            tz, tt, skipped, dtz, dtt = f(v, deriv=True)
+                return tfnal_derivs._vw_clamp_slacks(*(v[k] for k in
+                    tfnal_derivs._VW_SLACK_VARS), deriv=deriv, **kw)
+            sa_t, sb_t, skipped, dsa, dsb = f(v, deriv=True)
             self.assertEqual(np.count_nonzero(skipped), 0)
             # rw = 0 raises only where Sigma < 0 (+ eta)
-            self.assertGreater(np.count_nonzero(tt > v['tau']), 100)
-            for key in tfnal_derivs._VW_CLAMP_VARS:
-                for out, d in ((0, dtz), (1, dtt)):
+            self.assertGreater(np.count_nonzero(
+                sa_t + sb_t > v['sa'] + v['sb']), 100)
+            for i, key in enumerate(tfnal_derivs._VW_SLACK_VARS):
+                for out, d in ((0, dsa[i]), (1, dsb[i])):
                     num = []
                     for h in (1e-6, 1e-7):
                         p, m = dict(v), dict(v)
@@ -405,10 +452,10 @@ class KnownValues(unittest.TestCase):
                         num.append((f(p)[out] - f(m)[out]) / (2 * h))
                     conv = (np.abs(num[0] - num[1])
                             < 1e-4 * (1 + np.abs(num[1])))
-                    err = (np.abs(num[1] - d[key])[conv]
-                           / (1 + np.abs(d[key][conv])))
+                    err = np.abs(num[1] - d)[conv] / (1 + np.abs(d[conv]))
                     with self.subTest(rw=rw, var=key, out=out):
-                        self.assertGreater(np.count_nonzero(conv), 0.99 * len(conv))
+                        self.assertGreater(np.count_nonzero(conv),
+                                           0.99 * len(conv))
                         self.assertLess(err.max(), tol)
 
     def test_vw_raise_limits(self):
@@ -419,37 +466,36 @@ class KnownValues(unittest.TestCase):
         # undefined) any rw then satisfies both vW bounds, and rw = inf
         # keeps tau_zeta^ft (and so tau_Pi).
         ot = mcpdft.otfnal.get_transfnal(lih.mol, 'ftM06L')
-        v = self._random_clamp_inputs(seed=4)
-        z = ot.get_zeta(v['R'], fn_deriv=3)
-        tft = z[1] * v['tau_Rt'] + z[2] * v['sRR'] / 8
-        sa, sb = self._slacks(v, z, tft, v['tau'])
+        v = self._random_slack_inputs(ot, seed=4)
+        sa, sb, z, tau = v['sa'], v['sb'], v['zeta'], v['tau']
         self.assertGreater(np.count_nonzero(sa + sb < 0), 100)
         self.assertGreater(np.count_nonzero(np.minimum(sa, sb) < 0), 1000)
         # (where both slacks are negative, rw = inf adds the two face
-        # shares; see _vw_raise_tau)
+        # shares; see _vw_raise)
         expect = {0.0: np.maximum(0, -(sa + sb)),
                   np.inf: np.maximum(-(sa + sb),
-                                     2 * np.maximum(-sa, 0) / (1 + z[0])
-                                     + 2 * np.maximum(-sb, 0) / (1 - z[0]))}
+                                     2 * np.maximum(-sa, 0) / (1 + z)
+                                     + 2 * np.maximum(-sb, 0) / (1 - z))}
         for rw in (0.0, 0.1, 1.0, 10.0, np.inf):
-            dT = tfnal_derivs._vw_raise_tau(v['rho'], v['R'], v['srr'],
-                v['sRR'], v['tau'], v['tau_Rt'], z, rw, 0.0)
+            dT = tfnal_derivs._vw_raise(sa, sb, z, tau, rw, 0.0)[0]
             if rw in expect:
                 with self.subTest(rw=rw, check='raise'):
                     err = np.abs(dT - expect[rw]) / (1 + expect[rw])
                     self.assertLess(err.max(), 1e-10)
-            tz, tt, skipped = tfnal_derivs._vw_enforce(v['rho'], v['R'],
-                v['srr'], v['sRR'], v['tau'], v['tau_Rt'], z, eps_max=0.0,
-                delta=0.05, R0=ot.R0, rw=rw, eta=1e-10, eps_min=0.0)
-            sa1, sb1 = self._slacks(v, z, tz, tt)
+            sa1, sb1, skipped = tfnal_derivs._vw_clamp_slacks(sa, sb, z,
+                v['R'], tau, eps_max=0.0, delta=0.05, R0=ot.R0, rw=rw,
+                eta=1e-10, eps_min=0.0)
             ok = ~skipped
             with self.subTest(rw=rw, check='vW'):
                 self.assertGreater(np.count_nonzero(ok), 0.99 * len(ok))
                 self.assertGreater(np.minimum(sa1, sb1)[ok].min(),
-                                   -1e-7 * v['tau'][ok].max())
+                                   -1e-7 * tau[ok].max())
             if np.isinf(rw):
+                # tau_zeta kept <=> Delta = (1+zeta) Sigma / 2 - s_a kept
                 with self.subTest(rw=rw, check='tau_Pi kept'):
-                    err = np.abs(tz - tft)[ok] / (1 + np.abs(tft[ok]))
+                    D0 = (1 + z) * (sa + sb) / 2 - sa
+                    D1 = (1 + z) * (sa1 + sb1) / 2 - sa1
+                    err = np.abs(D1 - D0)[ok] / (1 + np.abs(D0[ok]))
                     self.assertLess(err.max(), 1e-6)
 
     def test_absolute_requirements(self):
@@ -504,20 +550,19 @@ class KnownValues(unittest.TestCase):
                 self.assertGreater(nskip_before, 0)
             else:
                 self.assertEqual(nskip_before, 0)
-        # #3: without derivatives of zeta (sRR = tau_R~ = 0) and with
-        # tau > tau_W, the clamp and raise leave tMGGA (tau_zeta = 0) alone
-        v = self._random_clamp_inputs(seed=5)
-        v['sRR'][:] = 0
-        v['tau_Rt'][:] = 0
-        v['tau'] = (1.01 + v['tau']) * v['srr'] / (8 * v['rho'])
-        z = ot.get_zeta(v['R'], fn_deriv=3)
+        # #3: without derivatives of zeta (sigma_zeta,zeta = tau_zeta = 0),
+        # the slacks are shared out as in tMGGA, s_s = (1 +- zeta) Sigma / 2;
+        # with Sigma > 0, the clamp and raise leave them alone
+        v = self._random_slack_inputs(ot, seed=5)
+        Sig = 0.01 + np.abs(v['sa'] + v['sb'])
+        v['sa'], v['sb'] = (1 + v['zeta']) * Sig / 2, (1 - v['zeta']) * Sig / 2
         for rw in (None, 0.0, 1.0, np.inf):
-            tz, tt, skipped = tfnal_derivs._vw_enforce(v['rho'], v['R'],
-                v['srr'], v['sRR'], v['tau'], v['tau_Rt'], z,
-                **dict(ot._vw_clamp_params(), rw=rw))
+            sa1, sb1, skipped = tfnal_derivs._vw_clamp_slacks(*(v[k] for k in
+                tfnal_derivs._VW_SLACK_VARS), **dict(ot._vw_clamp_params(),
+                                                       rw=rw))
             with self.subTest(req=3, rw=rw):
-                self.assertLess(np.abs(tz).max(), 1e-14)
-                self.assertLess(np.abs(tt - v['tau']).max(), 1e-14)
+                self.assertLess(np.abs(sa1 - v['sa']).max(), 1e-14)
+                self.assertLess(np.abs(sb1 - v['sb']).max(), 1e-14)
         ot.vw_clamp, ot.vw_rw = False, None
 
     def test_eff_2body_symmetry(self):

@@ -684,37 +684,18 @@ def _ftMGGA_jT_op_m2z(x, rho, zeta, tau_zeta):
     return jTx
 
 
-def _ftMGGA_jT_op_z2R(x, zeta, srR, sRR, tau_Rt, dtau_zeta=None,
-                      dtau_t=None):
+def _ftMGGA_jT_op_z2R(x, zeta, srR, sRR, tau_Rt):
     # rho,zeta -> rho,R~ step of _ftMGGA_jT_op below. Only the terms which
     # are not already in _ftGGA_jT_op_z2R; i.e., x[2] = x[4] = 0
     # zeta = Z(R), srz = Z' srR, tau_zeta = Z' tau_R~ + Z'' sRR / 8
-    # If dtau_zeta is given (vW clamp; see _vw_clamp_tau_zeta), it holds the
-    # partial derivatives of tau_zeta wrt (rho, R, srr, sRR, tau, tau_R~)
-    # instead.
     jTx = np.zeros_like(x)
     jTx[0] = x[0]
-    jTx[1] = x[1] * zeta[1] + x[3] * srR * zeta[2]
+    jTx[1] = (x[1] * zeta[1] + x[3] * srR * zeta[2]
+              + x[6] * (zeta[2] * tau_Rt + zeta[3] * sRR / 8))
     jTx[3] = x[3] * zeta[1]
+    jTx[4] = x[6] * zeta[2] / 8
     jTx[5] = x[5]
-    if dtau_zeta is None:
-        jTx[1] += x[6] * (zeta[2] * tau_Rt + zeta[3] * sRR / 8)
-        jTx[4] = x[6] * zeta[2] / 8
-        jTx[6] = x[6] * zeta[1]
-    else:
-        jTx[0] += x[6] * dtau_zeta['rho']
-        jTx[1] += x[6] * dtau_zeta['R']
-        jTx[2] = x[6] * dtau_zeta['srr']
-        jTx[4] = x[6] * dtau_zeta['sRR']
-        jTx[5] += x[6] * dtau_zeta['tau']
-        jTx[6] = x[6] * dtau_zeta['tau_Rt']
-    if dtau_t is not None:
-        # vW raise: the tau row of the (rho, zeta, ...) list is tau~, a
-        # function of (rho, R, srr, sRR, tau, tau_R~); see _vw_raise_tau
-        jTx[5] -= x[5]
-        for row, key in ((0, 'rho'), (1, 'R'), (2, 'srr'), (4, 'sRR'),
-                         (5, 'tau'), (6, 'tau_Rt')):
-            jTx[row] += x[5] * dtau_t[key]
+    jTx[6] = x[6] * zeta[1]
     return jTx
 
 
@@ -741,7 +722,7 @@ def _ftMGGA_jT_op_R2Pi(x, rho, Pi, R, srr, srP, sPP):
     return jTx
 
 
-def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
+def _ftMGGA_jT_op(x, rho, Pi, R, zeta):
     # On a grid, evaluate the contribution to the matrix-vector product
     # of the transpose of the Jacobian
     #     d(ttau?)                         [fictitious kinetic densities]
@@ -750,8 +731,9 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
     # with a vector x_(ttau?), for fully-translated meta-GGAs, where
     #   ttau? = (tau +- tau_m~) / 2
     #   tau_m~ = zeta tau + rho tau_zeta + sigma_rho,zeta / 4
-    # (see ftransfnal.get_rho_translated). The variable lists of the
-    # intermediate steps are
+    # (see ftransfnal.get_rho_translated), without the vW enforcement (whose
+    # transposed Jacobian, _vw_clamp_jT_op, is applied to x beforehand). The
+    # variable lists of the intermediate steps are
     #   (rho, m, srr, srm, smm, tau, tau_m) ->
     #   (rho, zeta, srr, srz, szz, tau, tau_zeta) ->
     #   (rho, R~, srr, srR~, sR~R~, tau, tau_R~) ->
@@ -764,9 +746,6 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
     #   Pi : ndarray of shape (5, ngrids): Pi, Pi', tau_Pi
     #   R : ndarray of shape (4, ngrids): R and R'
     #   zeta : ndarray of shape (4, ngrids): zeta, dzeta/dR, ...
-    #   vw_clamp : None, or dict of keyword arguments of _vw_enforce: apply
-    #       the vW clamp of tau_zeta, and the vW raise of tau if its 'rw' is
-    #       not None (see _vw_clamp_tau_zeta and _vw_raise_tau)
     # Returns: ndarray of shape (7, ngrids)
 
     # ab -> cs step
@@ -781,38 +760,12 @@ def _ftMGGA_jT_op(x, rho, Pi, R, zeta, vw_clamp=None):
     sRR = (R[1:4] * R[1:4]).sum(0)
     tau_Rt = _get_tau_Rt(rho, Pi, R, srr=srr, srP=srP)
     tau_zeta = zeta[1] * tau_Rt + zeta[2] * sRR / 8
-    dtau_zeta = dtau_t = None
-    rho_m2z = rho
-    if vw_clamp is not None:
-        dtau_zeta = {'rho': np.zeros_like(tau_zeta),
-                     'R': zeta[2] * tau_Rt + zeta[3] * sRR / 8,
-                     'srr': np.zeros_like(tau_zeta),
-                     'sRR': zeta[2] / 8,
-                     'tau': np.zeros_like(tau_zeta),
-                     'tau_Rt': zeta[1].copy()}
-        raising = vw_clamp.get('rw', None) is not None
-        if raising:
-            dtau_t = {key: np.zeros_like(tau_zeta) for key in _VW_CLAMP_VARS}
-            dtau_t['tau'][:] = 1
-            rho_m2z = rho.copy()
-        idx = rho[0] > 1e-15
-        tz, tt, skipped, dtz, dtt = _vw_enforce(rho[0, idx], R[0, idx],
-            srr[idx], sRR[idx], rho[4, idx], tau_Rt[idx], zeta[:, idx],
-            deriv=True, **vw_clamp)
-        tau_zeta[idx] = tz
-        for key in _VW_CLAMP_VARS:
-            dtau_zeta[key][idx] = dtz[key]
-        if raising:
-            rho_m2z[4, idx] = tt
-            for key in _VW_CLAMP_VARS:
-                dtau_t[key][idx] = dtt[key]
 
-    # cs -> rho,zeta step (with tau~ in place of tau if raising)
-    jTx = _ftMGGA_jT_op_m2z((xc, xm), rho_m2z, zeta, tau_zeta)
+    # cs -> rho,zeta step
+    jTx = _ftMGGA_jT_op_m2z((xc, xm), rho, zeta, tau_zeta)
 
     # rho,zeta -> rho,R~ step
-    jTx = _ftMGGA_jT_op_z2R(jTx, zeta, srR, sRR, tau_Rt, dtau_zeta=dtau_zeta,
-                            dtau_t=dtau_t)
+    jTx = _ftMGGA_jT_op_z2R(jTx, zeta, srR, sRR, tau_Rt)
 
     # rho,R~ -> rho,Pi step
     jTx = _ftMGGA_jT_op_R2Pi(jTx, rho, Pi, R, srr, srP, sPP)
@@ -927,52 +880,97 @@ def _vw_ramp_g(y, e, n):
 
 
 # --------------------------------------------------------------------------
-# vW clamp of tau_zeta
+# vW enforcement on the translated spin kinetic energy densities
 # --------------------------------------------------------------------------
-# TODO(ftMGGA): prototype. The clamp is applied as part of the
-# L_rhoR~ -> L_rhozeta step.
+# TODO(ftMGGA): prototype. The enforcement is a post-facto correction of the
+# unclamped fully-translated spin kinetic energy densities tau_s^t (s = a,
+# b), applied pointwise after the translation (see
+# ftransfnal.get_rho_translated). It leaves rho_s^t and their gradients
+# alone, and is a function only of the vW slacks
 #
-# The translated spin kinetic energy densities sum to the real one,
-# tau_a^t + tau_b^t = tau, and can be written
+#   s_s = tau_s^t - sigma_ss^t / (8 rho_s^t),
 #
-#   tau_s^t = sigma_ss^t / (8 rho_s^t) + s_s,     s_a + s_b = Sigma,
-#   Sigma = tau - sigma_rho,rho / (8 rho) - rho sigma_zeta,zeta / (8 (1-zeta^2))
+# of zeta = (rho_a^t - rho_b^t) / rho, of R (through the shoulder width of
+# the clamp), and of tau = tau_a^t + tau_b^t (through the margin of the
+# raise). It replaces s_s by s~_s, i.e.,
 #
-# so the vW bound for both spins is 0 <= w <= 1, where w = s_a / Sigma is
-# the share of the total vW slack given to spin alpha. In terms of w,
+#   tau_s^t -> sigma_ss^t / (8 rho_s^t) + s~_s.
 #
-#   rho tau_zeta = rho tau_zeta^ref + Sigma (2 w - 1 - zeta),
-#   tau_zeta^ref = -zeta sigma_zeta,zeta / (4 (1 - zeta^2)),
+# Both vW bounds are s~_a, s~_b >= 0. Write Sigma = s_a + s_b and
+# w = s_a / Sigma, the share of the total slack given to spin alpha, so that
+# both bounds are 0 <= w <= 1 with Sigma > 0. The enforcement is a raise
+# (step 1, only if rw is not None) followed by a clamp (step 2).
 #
-# where tau_zeta^ref is the value for which the slack is shared out as in
-# tMGGAs, w = (1 + zeta) / 2. The fully-translated tau_zeta^ft (see
-# _get_tau_Rt) gives some w^ft, which can lie outside [0,1]. The clamp
-# replaces it by w = c(w^ft), where c maps into [0,1], is the identity on
-# [a, 1-b], and bends over smoothly into "shoulders" which reach the bounds
-# exactly at w = -a and w = 1 + b:
+# 1. Raise. The off-diagonal of the spin-summed 1-RDM is translated as well,
+#
+#   rho~(r+s, r-s) = rho(r+s, r-s) kappa(r, s),   kappa(r, 0) = 1,
+#
+# with kappa even in s. That leaves rho, its gradient, zeta, grad zeta, and
+# tau_zeta unchanged, and raises the spin-summed tau by dT, which is shared
+# out in proportion to the spin densities:
+#
+#   s_a -> s_a + (1 + zeta) dT / 2,   s_b -> s_b + (1 - zeta) dT / 2,
+#   Sigma~ = Sigma + dT.
+#
+# In the plane of x = rho tau_zeta and T = tau - tau_W, the vW-feasible set
+# is a wedge. Moving to the nearest feasible point in the metric
+# a_x dx^2 + a_T dT^2 raises T by the share k_s (-s_s) of the violation of
+# the bound of spin s that lands on T, or, if that is not enough to make the
+# wedge non-empty, by -Sigma (the apex), where
+#
+#   k_a = 2 (1 + zeta) / (1/rw + (1 + zeta)^2),
+#   k_b = 2 (1 - zeta) / (1/rw + (1 - zeta)^2),     rw = a_x / a_T.
+#
+# The raise implemented here is
+#
+#   dT = smax(k_a g(-s_a) + k_b g(-s_b), eta tau - Sigma; eta tau)
+#
+# where g(y) is a C^n ramp, 0 for y <= 0 and y - e/2 for y >= e (e = eta
+# tau), and smax is a C^n maximum that differs from max only where its
+# arguments are within e of each other (see the section "Smooth switching
+# functions" above). Feasible points with Sigma >= 2 e are therefore not
+# raised at all. As eta -> 0 this is the T component of the weighted
+# projection wherever at most one bound is violated; where both are (which
+# needs Sigma < 0), it raises T by the sum of the two face shares, i.e., at
+# least as far as the projection. The clamp (step 2) then moves x onto the
+# nearest edge of the wedge at the raised T, which is the x component of the
+# projection.
+#   rw = 0   : dT = max(0, -Sigma) (+ eta), the smallest raise that makes the
+#              clamp possible; the clamp does the rest ("minimal raise").
+#   rw = inf : dT raises T until neither bound is violated, keeping
+#              tau_zeta^ft and so tau_Pi everywhere ("full raise"); dT
+#              diverges as zeta -> 1, because k_b (-s_b) does.
+# In between, the fraction of tau_Pi kept at a point on the b edge is
+# rw (1 - zeta)^2 / (1 + rw (1 - zeta)^2), which -> 0 as zeta -> 1, so the
+# raise stays finite and the clamp takes over near full polarization.
+#
+# 2. Clamp. The raised share w = (s_a + (1 + zeta) dT / 2) / Sigma~, which
+# can lie outside [0,1], is replaced by c(w), where c maps into [0,1], is the
+# identity on [a, 1-b], and bends over smoothly into "shoulders" which reach
+# the bounds exactly at w = -a and w = 1 + b:
 #
 #   c(w; a, b) = smin(smax(w, 0; a), 1; b),
 #   a = eps(R) (1 + zeta) / 2,    b = eps(R) (1 - zeta) / 2,
 #   eps(R) = eps_min + (eps_max - eps_min) S_n((R - R0) / delta),
 #
 # with smax, smin and S_n as in the section "Smooth switching functions"
-# above. With eps_min = 0, S_n = 0 below R0, and c is the hard clip
-# min(max(w,0),1) for R <= R0. That keeps single determinants exact there:
-# they always have 0 <= w <= 1, and one-orbital spin densities sit exactly
-# on w = 0 or 1, so no smooth c could be exact for them. Inside the
-# smoothing window, single-determinant exactness is already given up, so c
-# is smooth (C^n) there. For R >= R1, zeta = 0 and w^ft = 1/2, so the clamp
-# never acts.
+# above, and then
 #
-# The tunable numbers (eps_max, delta, eps_min, and the order n of the
-# switching functions) are attributes of ftransfnal; see FT_VW_EPS_MAX,
-# FT_VW_DELTA, FT_VW_EPS_MIN and FT_VW_SMOOTH_ORDER in otfnal.py. A further
-# choice is how the
-# shoulder widths a and b scale with zeta: in proportion to the tMGGA share
-# of each spin's slack, (1 +- zeta) / 2, which keeps the tMGGA point
-# w = (1 + zeta) / 2 inside [a, 1-b] even as zeta -> 1. Constant widths
-# a = b = eps would also work except as zeta -> 1. That choice is made in
-# _vw_clamp_tau_zeta.
+#   s~_a = Sigma~ c,   s~_b = Sigma~ (1 - c).
+#
+# At fixed Sigma~ the clamp moves kinetic energy density from one spin to
+# the other; it is the same as clamping tau_zeta. With eps_min = 0, S_n = 0
+# below R0, and c is the hard clip min(max(w,0),1) for R <= R0. That keeps
+# single determinants exact there: they always have 0 <= w <= 1, and
+# one-orbital spin densities sit exactly on w = 0 or 1, so no smooth c could
+# be exact for them. Inside the smoothing window, single-determinant
+# exactness is already given up, so c is smooth (C^n) there. For R >= R1,
+# zeta = 0 and tau_zeta = 0, so w = 1/2 and the clamp never acts.
+#
+# The shoulder widths a and b scale in proportion to the tMGGA share of each
+# spin's slack, (1 +- zeta) / 2, which keeps the tMGGA point
+# w = (1 + zeta) / 2 inside [a, 1-b] even as zeta -> 1 (TUNABLE CHOICE;
+# constant widths a = b = eps would also work except as zeta -> 1).
 #
 # The hard clip below R0 is not idle: in the LiH test (test_ftmgga.py) the
 # unclamped translation violates the beta vW bound at thousands of grid
@@ -980,13 +978,16 @@ def _vw_ramp_g(y, e, n):
 # rho_b^t). One-orbital beta densities there sit at w = 1 within roundoff,
 # so the clip's kink matters; see clip_tol in _vw_clamp_c.
 #
-# Where the clamp saturates (c' = 0), tau_zeta no longer depends on
-# tau_R~, and so not on tau_Pi either: the off-top information is switched
-# off exactly where it would give unphysical kinetic energy densities.
+# Where the clamp saturates (c' = 0), tau_s^t no longer depends on tau_Pi:
+# the off-top information is switched off exactly where it would give
+# unphysical kinetic energy densities.
 #
-# Not handled: Sigma <= 0 (no tau_zeta satisfies both vW bounds; this never
-# happened in the LiF tests) or 1 - zeta^2 ~ 0. At such points the
-# unclamped tau_zeta^ft is kept, and _vw_clamp_tau_zeta reports them.
+# Not handled ("skipped"): 1 - zeta^2 ~ 0 (neither raise nor clamp), and
+# Sigma~ <= 0 (no clamp; only possible without the raise, rw = None). At such
+# points the raised but unclamped slacks are kept.
+#
+# TUNABLE: eps_max, delta, eps_min, rw, eta, and the order n of the
+# switching functions. See FT_VW_* in otfnal.py.
 
 
 def _vw_clamp_side(w, a, n, clip_tol):
@@ -1040,330 +1041,261 @@ def _vw_clamp_c(w, a, b, n=2, clip_tol=1e-8):
     return c, cw, ca, cb
 
 
-_VW_CLAMP_VARS = ('rho', 'R', 'srr', 'sRR', 'tau', 'tau_Rt')
-
-def _vw_clamp_tau_zeta(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta,
-                       R0, deriv=False, tol=1e-12, eps_min=0.0, order=2):
-    r''' Clamp tau_zeta so that both translated spin kinetic energy
-    densities satisfy the von Weizsaecker bound (see the comment block
-    above). Everything is evaluated pointwise at s = 0, from variables of
-    the list (rho, R~, srr, srR~, sR~R~, tau, tau_R~), with R~ = R there.
-
-    Args:
-        rho : ndarray of shape (ngrids)
-            total density
-        R : ndarray of shape (ngrids)
-            on-top ratio
-        srr : ndarray of shape (ngrids)
-            |rho'|^2
-        sRR : ndarray of shape (ngrids)
-            |R'|^2
-        tau : ndarray of shape (ngrids)
-            total kinetic energy density
-        tau_Rt : ndarray of shape (ngrids)
-            tau_R~ (see _get_tau_Rt)
-        zeta : ndarray of shape (3 or 4, ngrids)
-            zeta and its derivatives wrt R up to third order (third order
-            only needed if deriv)
-        eps_max, delta, R0 : floats
-            see FT_VW_EPS_MAX and FT_VW_DELTA in otfnal.py
-
-    Kwargs:
-        deriv : bool
-            if True, also return the partial derivatives of tau_zeta
-        tol : float
-            points with Sigma / rho <= tol * tau / rho or 1 - zeta^2 <= tol
-            are left unclamped
-        eps_min : float
-            floor of the shoulder width, eps = eps_min + (eps_max - eps_min)
-            S((R - R0) / delta). The default 0 gives the hard clip below R0;
-            any eps_min > 0 makes the clamp formally C^n everywhere at the
-            cost of an O(eps_min) error for single determinants that sit on
-            the bound (see FT_VW_EPS_MIN in otfnal.py)
-        order : integer >= 1
-            order n of the smooth switching functions (see
-            FT_VW_SMOOTH_ORDER in otfnal.py)
-
-    Returns:
-        tau_zeta : ndarray of shape (ngrids)
-        skipped : ndarray of shape (ngrids) and dtype bool
-            where tau_zeta was left unclamped because Sigma <= 0 or
-            1 - zeta^2 ~ 0
-        dtau_zeta : dict of ndarrays of shape (ngrids)
-            only if deriv; keys are _VW_CLAMP_VARS
-    '''
-    z, z1, z2 = zeta[0], zeta[1], zeta[2]
-    tft = z1 * tau_Rt + z2 * sRR / 8
-    if deriv:
-        z3 = zeta[3]
-        dtz = {'rho': np.zeros_like(rho),
-               'R': z2 * tau_Rt + z3 * sRR / 8,
-               'srr': np.zeros_like(rho),
-               'sRR': z2 / 8,
-               'tau': np.zeros_like(rho),
-               'tau_Rt': z1.copy()}
-    tz = tft.copy()
-    omz2 = 1 - z * z
-    ok = omz2 > tol
-    q = np.zeros_like(rho)
-    q[ok] = z1[ok] * z1[ok] * sRR[ok] / omz2[ok]  # sigma_zeta,zeta/(1-zeta^2)
-    X = tau / rho - srr / (8 * rho * rho) - q / 8   # X = Sigma / rho
-    ok &= X > tol * np.abs(tau / rho)
-    skipped = ~ok
-    if not np.any(ok):
-        return (tz, skipped, dtz) if deriv else (tz, skipped)
-
-    # restrict to points where the clamp is defined
-    r, R_, srr_, sRR_, tau_, X_, q_ = (v[ok] for v in (rho, R, srr, sRR, tau,
-                                                        X, q))
-    z_, z1_, z2_, omz2_, tft_ = (v[ok] for v in (z, z1, z2, omz2, tft))
-    tref = -z_ * q_ / 4
-    w = (1 + z_) / 2 + (tft_ - tref) / (2 * X_)
-    S, dS = _smoothstep((R_ - R0) / delta, order)
-    eps = eps_min + (eps_max - eps_min) * S
-    # Shoulder widths in proportion to each spin's tMGGA share (TUNABLE
-    # CHOICE; see the comment block above)
-    a = eps * (1 + z_) / 2
-    b = eps * (1 - z_) / 2
-    c, cw, ca, cb = _vw_clamp_c(w, a, b, n=order)
-    G = 2 * c - 1 - z_
-    tz[ok] = tref + X_ * G
-    if not deriv:
-        return tz, skipped
-
-    # Partial derivatives. Write d(.)/dv for each v in _VW_CLAMP_VARS:
-    #   tau_zeta = tref + X G,  G = 2 c(w, a, b) - 1 - zeta,
-    #   w = (1+zeta)/2 + (tft - tref) / (2 X)
-    tau_Rt_ = tau_Rt[ok]
-    z3_ = z3[ok]
-    deps = (eps_max - eps_min) * dS / delta
-    zero = np.zeros_like(r)
-    one = np.ones_like(r)
-    # primitive partials (zeta, tft, q, X, eps)
-    d_z = {'R': z1_}
-    d_tft = {'R': z2_ * tau_Rt_ + z3_ * sRR_ / 8, 'sRR': z2_ / 8,
-             'tau_Rt': z1_}
-    d_q = {'sRR': z1_ * z1_ / omz2_,
-           'R': sRR_ * (2 * z1_ * z2_ / omz2_
-                        + 2 * z_ * z1_ * z1_ * z1_ / (omz2_ * omz2_))}
-    d_X = {'rho': -tau_ / (r * r) + srr_ / (4 * r * r * r),
-           'srr': -one / (8 * r * r), 'tau': one / r}
-    d_eps = {'R': deps}
-    for v in _VW_CLAMP_VARS:
-        dz = d_z.get(v, zero)
-        dq = d_q.get(v, zero)
-        dX = d_X.get(v, zero) - dq / 8
-        dtref = -(dz * q_ + z_ * dq) / 4
-        dw = dz / 2 + (d_tft.get(v, zero) - dtref) / (2 * X_)
-        dw -= (tft_ - tref) * dX / (2 * X_ * X_)
-        de = d_eps.get(v, zero)
-        da = de * (1 + z_) / 2 + eps * dz / 2
-        db = de * (1 - z_) / 2 - eps * dz / 2
-        dG = 2 * (cw * dw + ca * da + cb * db) - dz
-        dtz[v][ok] = dtref + G * dX + X_ * dG
-    return tz, skipped, dtz
+# Variables of _vw_raise and _vw_clamp_slacks, in the order of the rows of
+# their derivative arrays
+_VW_SLACK_VARS = ('sa', 'sb', 'zeta', 'R', 'tau')
 
 
-# --------------------------------------------------------------------------
-# vW raise of the translated tau_rho
-# --------------------------------------------------------------------------
-# TODO(ftMGGA): prototype.
-#
-# The tau_zeta clamp above cannot help where Sigma <= 0, and wherever it
-# saturates it switches off tau_Pi (the off-top Laplacian). The raise
-# translates the off-diagonal of the spin-summed 1-RDM as well,
-#
-#   rho~(r+s, r-s) = rho(r+s, r-s) kappa(r, s),   kappa(r, 0) = 1,
-#
-# with kappa even in s, which leaves rho, its gradient, zeta, grad zeta, and
-# (since zeta is still built from the REAL rho(r1,r2) and Pi) tau_zeta^ft
-# unchanged, and changes only the spin-summed kinetic energy density,
-#
-#   tau~ = tau - rho nabla_s^2 kappa / 8 = tau + dT,
-#
-# so that tau_a^t + tau_b^t = tau~ instead of tau. With T = tau - tau_W, the
-# unclamped vW slacks rise linearly with dT,
-#
-#   s_a(dT) = s_a + (1 + zeta) dT / 2,   s_b(dT) = s_b + (1 - zeta) dT / 2.
-#
-# In the plane of x = rho tau_zeta and T, the vW-feasible set is a wedge.
-# Moving to the nearest feasible point in the metric a_x dx^2 + a_T dT^2
-# raises T by the share k_s (-s_s) of the violation of the bound of spin s
-# that lands on T, or, if that is not enough to make the wedge non-empty,
-# by -Sigma (the apex), where
-#
-#   k_a = 2 (1 + zeta) / (1/rw + (1 + zeta)^2),
-#   k_b = 2 (1 - zeta) / (1/rw + (1 - zeta)^2),     rw = a_x / a_T.
-#
-# The raise implemented here is
-#
-#   dT = smax(k_a g(-s_a) + k_b g(-s_b), eta tau - Sigma)
-#
-# where g(y) is a C^n ramp, 0 for y <= 0 and y - e/2 for y >= e (e = eta
-# tau), and smax is a C^n maximum that differs from max only where its
-# arguments are within e of each other (see the section "Smooth switching
-# functions" above). Feasible points with Sigma >= 2 e
-# are therefore not raised at all. As eta -> 0 this is the T component of
-# the weighted projection wherever at most one bound is violated; where
-# both are (which needs Sigma < 0), it raises T by the sum of the two face
-# shares, i.e., at least as far as the projection. The
-# tau_zeta clamp (_vw_clamp_tau_zeta) is then applied with tau~ in place of
-# tau; it moves x onto the nearest edge of the wedge at the raised T, which
-# is the x component of the projection.
-#   rw = 0   : dT = max(0, -Sigma) (+ eta), the smallest raise that makes the
-#              clamp possible; the clamp does the rest ("minimal raise").
-#   rw = inf : dT raises T until neither bound is violated, keeping
-#              tau_zeta^ft and so tau_Pi everywhere ("full raise"); dT
-#              diverges as zeta -> 1, because k_b (-s_b) does.
-# In between, the fraction of tau_Pi kept at a point on the b edge is
-# rw (1 - zeta)^2 / (1 + rw (1 - zeta)^2), which -> 0 as zeta -> 1, so the
-# raise stays finite and the clamp takes over near full polarization.
-#
-# TUNABLE: rw, and eta (the width of smax, and the margin by which the raised
-# Sigma stays positive, as a fraction of tau). See FT_VW_RW and FT_VW_ETA in
-# otfnal.py.
-
-
-def _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta, deriv=False,
-                  tol=1e-12, order=2):
-    r''' The raise dT = tau~ - tau of the spin-summed kinetic energy density
-    (see the comment block above), from the variables of the list
-    (rho, R~, srr, srR~, sR~R~, tau, tau_R~) at s = 0.
+def _vw_raise(sa, sb, zeta, tau, rw, eta, order=2):
+    r''' The raise dT of the spin-summed kinetic energy density (step 1 of
+    the comment block above) and its partial derivatives.
 
     Args:
-        rho, R, srr, sRR, tau, tau_Rt, zeta : as in _vw_clamp_tau_zeta
+        sa, sb, zeta, tau : ndarrays of shape (n)
+            unclamped vW slacks, spin polarization, and tau_a^t + tau_b^t
         rw : float or np.inf
-            a_x / a_T, the cost of changing tau_zeta relative to tau~
+            a_x / a_T, the cost of changing tau_zeta relative to tau
         eta : float
             smoothing width and margin as a fraction of tau
 
     Kwargs:
-        deriv : bool
-            if True, also return the partial derivatives of dT
-        tol : float
-            no raise where 1 - zeta^2 <= tol or tau <= 0
         order : integer >= 1
-            order n of the smooth switching functions (see
-            FT_VW_SMOOTH_ORDER in otfnal.py)
+            order n of the smooth switching functions
 
     Returns:
-        dT : ndarray of shape (ngrids)
-        ddT : dict of ndarrays of shape (ngrids); only if deriv; keys are
-            _VW_CLAMP_VARS
+        dT : ndarray of shape (n)
+        ddT : ndarray of shape (5, n)
+            partial derivatives wrt _VW_SLACK_VARS
     '''
-    dT = np.zeros_like(rho)
-    ddT = {v: np.zeros_like(rho) for v in _VW_CLAMP_VARS}
-    ok = (1 - zeta[0] * zeta[0] > tol) & (tau > 0) & (rho > 0)
-    if not np.any(ok):
-        return (dT, ddT) if deriv else dT
-    r, Rr, s_rr, s_RR, t, tRt = (v[ok] for v in (rho, R, srr, sRR, tau,
-                                                  tau_Rt))
-    z, z1, z2 = (zeta[i][ok] for i in range(3))
-    z3 = zeta[3][ok] if deriv else None
-    nv = len(_VW_CLAMP_VARS)
-    iv = {v: i for i, v in enumerate(_VW_CLAMP_VARS)}
-    zero = np.zeros((nv, len(r)))
-    # primitives and their gradients wrt _VW_CLAMP_VARS (rows)
-    dz = zero.copy(); dz[iv['R']] = z1
-    tft = z1 * tRt + z2 * s_RR / 8
-    x0 = r * tft
-    dx0 = zero.copy()
-    if deriv:
-        dx0[iv['rho']] = tft
-        dx0[iv['R']] = r * (z2 * tRt + z3 * s_RR / 8)
-        dx0[iv['sRR']] = r * z2 / 8
-        dx0[iv['tau_Rt']] = r * z1
-    T = t - s_rr / (8 * r)
-    dTT = zero.copy()
-    dTT[iv['rho']] = s_rr / (8 * r * r)
-    dTT[iv['srr']] = -1 / (8 * r)
-    dTT[iv['tau']] = 1
-    qh = r * z1 * z1 * s_RR / 8   # rho sigma_zeta,zeta / 8
-    dqh = zero.copy()
-    dqh[iv['rho']] = z1 * z1 * s_RR / 8
-    dqh[iv['R']] = r * 2 * z1 * z2 * s_RR / 8
-    dqh[iv['sRR']] = r * z1 * z1 / 8
-    zp, zm = 1 + z, 1 - z
-    su = (x0 + zp * T - qh / zp) / 2
-    sd = (-x0 + zm * T - qh / zm) / 2
-    dsu = (dx0 + T * dz + zp * dTT - dqh / zp + qh * dz / (zp * zp)) / 2
-    dsd = (-dx0 - T * dz + zm * dTT - dqh / zm - qh * dz / (zm * zm)) / 2
+    zp, zm = 1 + zeta, 1 - zeta
+    zero = np.zeros_like(sa)
     u = 0.0 if np.isinf(rw) else (np.inf if rw == 0 else 1.0 / rw)
     if np.isinf(u):
-        ku = kd = np.zeros_like(z)
-        dku = dkd = np.zeros_like(z)
+        ku = kd = dku = dkd = zero
     else:
         Du, Dd = u + zp * zp, u + zm * zm
         ku, kd = 2 * zp / Du, 2 * zm / Dd
         dku = 2 * (u - zp * zp) / (Du * Du)       # d ku / d zeta
         dkd = -2 * (u - zm * zm) / (Dd * Dd)      # d kd / d zeta
-    e = eta * t
-    de = zero.copy(); de[iv['tau']] = eta
-    cA = e - su - sd
-    dcA = de - dsu - dsd
+    e = eta * tau
+    de = np.stack([zero, zero, zero, zero, zero + eta])
+    cA = e - sa - sb
+    dcA = de.copy()
+    dcA[0] -= 1
+    dcA[1] -= 1
     if eta > 0:
-        gu, gu_y, gu_e = _vw_ramp_g(-su, e, order)
-        gd, gd_y, gd_e = _vw_ramp_g(-sd, e, order)
+        gu, gu_y, gu_e = _vw_ramp_g(-sa, e, order)
+        gd, gd_y, gd_e = _vw_ramp_g(-sb, e, order)
         cF = ku * gu + kd * gd
-        dcF = (-ku * gu_y * dsu + gu * dku * dz + ku * gu_e * de
-               - kd * gd_y * dsd + gd * dkd * dz + kd * gd_e * de)
-        m3, aF, bA, eM = _vw_smax(cF, cA, e, order)
-        dm3 = aF * dcF + bA * dcA + eM * de
+        dcF = np.stack([-ku * gu_y, -kd * gd_y, gu * dku + gd * dkd, zero,
+                        (ku * gu_e + kd * gd_e) * eta])
+        dT, mF, mA, me = _vw_smax(cF, cA, e, order)
+        ddT = mF * dcF + mA * dcA + me * de
     else:
-        gu, gd = np.maximum(-su, 0), np.maximum(-sd, 0)
+        gu, gd = np.maximum(-sa, 0), np.maximum(-sb, 0)
         cF = ku * gu + kd * gd
-        dcF = (-ku * (gu > 0) * dsu + gu * dku * dz
-               - kd * (gd > 0) * dsd + gd * dkd * dz)
-        m3 = np.maximum(cF, cA)
-        dm3 = np.where(cF >= cA, dcF, dcA)
-    dT[ok] = m3
-    if not deriv:
-        return dT
-    for v, i in iv.items():
-        ddT[v][ok] = dm3[i]
+        dcF = np.stack([-ku * (gu > 0), -kd * (gd > 0), gu * dku + gd * dkd,
+                        zero, zero])
+        dT = np.maximum(cF, cA)
+        ddT = np.where(cF >= cA, dcF, dcA)
     return dT, ddT
 
 
-def _vw_enforce(rho, R, srr, sRR, tau, tau_Rt, zeta, eps_max, delta, R0,
-                rw=None, eta=0.0, eps_min=0.0, order=2, deriv=False):
-    r''' Enforce both vW bounds on the fully-translated spin kinetic energy
-    densities: raise tau (if rw is not None; see _vw_raise_tau), then clamp
-    tau_zeta at the raised tau (see _vw_clamp_tau_zeta). All smooth
-    switching functions are of order n = order >= 1 (see FT_VW_SMOOTH_ORDER
-    in otfnal.py).
+def _vw_clamp_slacks(sa, sb, zeta, R, tau, eps_max, delta, R0, rw=None,
+                     eta=0.0, eps_min=0.0, order=2, deriv=False, tol=1e-12):
+    r''' Enforce both vW bounds on the vW slacks of the translated spin
+    kinetic energy densities: raise (if rw is not None), then clamp (see the
+    comment block above).
+
+    Args:
+        sa, sb : ndarrays of shape (n)
+            unclamped vW slacks tau_s^t - sigma_ss^t / (8 rho_s^t)
+        zeta : ndarray of shape (n)
+            (rho_a^t - rho_b^t) / rho
+        R : ndarray of shape (n)
+            on-top ratio
+        tau : ndarray of shape (n)
+            tau_a^t + tau_b^t (= the real tau)
+        eps_max, delta, R0 : floats
+            see FT_VW_EPS_MAX and FT_VW_DELTA in otfnal.py
+
+    Kwargs:
+        rw : None or float
+            None: no raise. Otherwise, see FT_VW_RW in otfnal.py
+        eta, eps_min : floats
+            see FT_VW_ETA and FT_VW_EPS_MIN in otfnal.py
+        order : integer >= 1
+            order n of the smooth switching functions (see
+            FT_VW_SMOOTH_ORDER in otfnal.py)
+        deriv : bool
+            if True, also return the partial derivatives
+        tol : float
+            points with 1 - zeta^2 <= tol are left alone, and points with
+            Sigma~ <= tol |tau~| are left unclamped
 
     Returns:
-        tau_zeta, tau_t : ndarrays of shape (ngrids)
-            the clamped tau_zeta and the raised spin-summed tau~
-        skipped : ndarray of shape (ngrids) and dtype bool
-        dtau_zeta, dtau_t : dicts of ndarrays of shape (ngrids); only if
-            deriv; total partial derivatives wrt _VW_CLAMP_VARS
+        sa_t, sb_t : ndarrays of shape (n)
+            enforced slacks
+        skipped : ndarray of shape (n) and dtype bool
+            where the clamp was not applied
+        dsa_t, dsb_t : ndarrays of shape (5, n)
+            only if deriv; partial derivatives wrt _VW_SLACK_VARS
     '''
     if int(order) != order or order < 1:
         raise ValueError('vW smoothing order must be an integer >= 1; got '
                          '{}'.format(order))
-    ddT = {v: np.zeros_like(tau) for v in _VW_CLAMP_VARS}
-    if rw is None:
-        dT = np.zeros_like(tau)
-    else:
+    zp, zm = 1 + zeta, 1 - zeta
+    ok = zp * zm > tol
+    nvar = len(_VW_SLACK_VARS)
+    dT = np.zeros_like(sa)
+    ddT = np.zeros((nvar,) + sa.shape)
+    if rw is not None:
+        rok = ok & (tau > 0)
+        if np.any(rok):
+            dT[rok], ddT[:, rok] = _vw_raise(sa[rok], sb[rok], zeta[rok],
+                                             tau[rok], rw, eta, order=order)
+
+    # Raised, unclamped slacks
+    sa_t = sa + zp * dT / 2
+    sb_t = sb + zm * dT / 2
+    dsa_t = zp * ddT / 2
+    dsa_t[0] += 1
+    dsa_t[2] += dT / 2
+    dsb_t = zm * ddT / 2
+    dsb_t[1] += 1
+    dsb_t[2] -= dT / 2
+
+    # Clamp
+    Sig = sa + sb + dT
+    ok &= Sig > tol * np.abs(tau + dT)
+    skipped = ~ok
+    if np.any(ok):
+        S_, zp_, zm_ = Sig[ok], zp[ok], zm[ok]
+        w = sa_t[ok] / S_
+        Sn, dSn = _smoothstep((R[ok] - R0) / delta, order)
+        eps = eps_min + (eps_max - eps_min) * Sn
+        c, cw, ca, cb = _vw_clamp_c(w, eps * zp_ / 2, eps * zm_ / 2, n=order)
+        sa_t[ok] = S_ * c
+        sb_t[ok] = S_ * (1 - c)
         if deriv:
-            dT, ddT = _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw,
-                                    eta, deriv=True, order=order)
-        else:
-            dT = _vw_raise_tau(rho, R, srr, sRR, tau, tau_Rt, zeta, rw, eta,
-                               order=order)
-    tau_t = tau + dT
-    out = _vw_clamp_tau_zeta(rho, R, srr, sRR, tau_t, tau_Rt, zeta, eps_max,
-                             delta, R0, deriv=deriv, eps_min=eps_min,
-                             order=order)
+            dS = ddT[:, ok]
+            dS[0] += 1
+            dS[1] += 1
+            dw = (dsa_t[:, ok] - w * dS) / S_
+            deps = (eps_max - eps_min) * dSn / delta   # d eps / d R
+            dc = cw * dw
+            dc[2] += (ca - cb) * eps / 2
+            dc[3] += (ca * zp_ + cb * zm_) * deps / 2
+            dsa_t[:, ok] = dS * c + S_ * dc
+            dsb_t[:, ok] = dS - dsa_t[:, ok]
     if not deriv:
-        return out[0], tau_t, out[1]
-    tz, skipped, dtz = out
-    dtt = {v: ddT[v].copy() for v in _VW_CLAMP_VARS}
-    dtt['tau'] += 1
-    dtz_tot = {v: dtz[v] + dtz['tau'] * ddT[v] for v in _VW_CLAMP_VARS}
-    dtz_tot['tau'] = dtz['tau'] * dtt['tau']
-    return tz, tau_t, skipped, dtz_tot, dtt
+        return sa_t, sb_t, skipped
+    return sa_t, sb_t, skipped, dsa_t, dsb_t
+
+
+# Variables of the rows of the derivative array of _vw_clamp_tau
+_VW_SPIN_VARS = ('rho_a', 'rho_b', 'sigma_aa', 'sigma_bb', 'tau_a', 'tau_b',
+                 'R')
+
+
+def _vw_clamp_tau(rho_t, R, deriv=False, tol=1e-12, **kwargs):
+    r''' Enforce both vW bounds on the unclamped fully-translated spin
+    kinetic energy densities (see the comment block above).
+
+    Args:
+        rho_t : ndarray of shape (2, *, ngrids)
+            unclamped translated spin densities, with their gradients in
+            rows 1:4 and the kinetic energy densities in the last row
+        R : ndarray of shape (ngrids)
+            on-top ratio
+
+    Kwargs:
+        deriv : bool
+            if True, also return the partial derivatives
+        tol : float
+            see _vw_clamp_slacks
+        All others are passed to _vw_clamp_slacks
+
+    Returns:
+        tau_t : ndarray of shape (2, ngrids)
+            enforced translated spin kinetic energy densities
+        skipped : ndarray of shape (ngrids) and dtype bool
+            where the clamp was not applied, among points with rho > 1e-15
+        dtau_t : ndarray of shape (2, 7, ngrids)
+            only if deriv; partial derivatives of tau_t wrt _VW_SPIN_VARS
+    '''
+    rs = rho_t[:, 0]
+    rho = rs.sum(0)
+    tau_t = rho_t[:, -1].copy()
+    ngrid = rho.shape[-1]
+    dtau_t = np.zeros((2, len(_VW_SPIN_VARS), ngrid))
+    dtau_t[0, 4] = dtau_t[1, 5] = 1
+    idx = rho > 1e-15
+    zeta = np.zeros(ngrid)
+    zeta[idx] = (rs[0, idx] - rs[1, idx]) / rho[idx]
+    good = idx & (1 - zeta * zeta > tol)
+    skipped = idx & ~good
+    if not np.any(good):
+        return (tau_t, skipped, dtau_t) if deriv else (tau_t, skipped)
+    ra, rb, r = rs[0, good], rs[1, good], rho[good]
+    saa, sbb = ((rho_t[:, 1:4, good] ** 2).sum(1))
+    ta, tb = rho_t[0, -1, good], rho_t[1, -1, good]
+    vwa, vwb = saa / (8 * ra), sbb / (8 * rb)
+    out = _vw_clamp_slacks(ta - vwa, tb - vwb, zeta[good], R[good], ta + tb,
+                           deriv=deriv, tol=tol, **kwargs)
+    tau_t[0, good] = vwa + out[0]
+    tau_t[1, good] = vwb + out[1]
+    skipped[good] = out[2]
+    if not deriv:
+        return tau_t, skipped
+    # d(sa, sb, zeta, R, tau) / d(_VW_SPIN_VARS)
+    n = len(r)
+    M = np.zeros((len(_VW_SLACK_VARS), len(_VW_SPIN_VARS), n))
+    M[0, 0], M[0, 2], M[0, 4] = vwa / ra, -1 / (8 * ra), 1
+    M[1, 1], M[1, 3], M[1, 5] = vwb / rb, -1 / (8 * rb), 1
+    M[2, 0], M[2, 1] = 2 * rb / (r * r), -2 * ra / (r * r)
+    M[3, 6] = 1
+    M[4, 4] = M[4, 5] = 1
+    # d(sigma_ss / (8 rho_s)) / d(_VW_SPIN_VARS)
+    J = np.zeros((2, len(_VW_SPIN_VARS), n))
+    J[0, 0], J[0, 2] = -vwa / ra, 1 / (8 * ra)
+    J[1, 1], J[1, 3] = -vwb / rb, 1 / (8 * rb)
+    J += np.einsum('skn,kjn->sjn', np.stack(out[3:5]), M)
+    dtau_t[:, :, good] = J
+    return tau_t, skipped, dtau_t
+
+
+def _vw_clamp_jT_op(x, rho_t, R, **kwargs):
+    r''' Multiply the transpose of the Jacobian of the vW enforcement
+    (_vw_clamp_tau) by a vector x.
+
+    Args:
+        x : sequence of 7 ndarrays of shape (ngrids)
+            (vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a,
+            vtau_b) wrt the enforced translated spin densities
+        rho_t : ndarray of shape (2, *, ngrids)
+            unclamped translated spin densities
+        R : ndarray of shape (ngrids)
+            on-top ratio
+
+    Kwargs:
+        passed to _vw_clamp_tau
+
+    Returns:
+        x : list of 7 ndarrays of shape (ngrids)
+            the same, wrt the unclamped translated spin densities
+        xR : ndarray of shape (ngrids)
+            the part wrt R, which the unclamped translation does not see
+    '''
+    dtau_t = _vw_clamp_tau(rho_t, R, deriv=True, **kwargs)[2]
+    y = x[5] * dtau_t[0] + x[6] * dtau_t[1]
+    x = list(x)
+    x[0] = x[0] + y[0]
+    x[1] = x[1] + y[1]
+    x[2] = x[2] + y[2]
+    x[4] = x[4] + y[3]
+    x[5], x[6] = y[4], y[5]
+    return x, y[6]
 
 
 def _libxc_mgga_chain_rule(rho_t, vxc, tau_thresh=1e-20, tau_fixed=None,

@@ -16,6 +16,7 @@
 
 import numpy as np
 import copy
+import warnings
 from scipy import linalg
 from pyscf import lib, dft
 from pyscf.lib import logger
@@ -26,11 +27,102 @@ from pyscf.mcpdft import pdft_veff, tfnal_derivs, _libxc, _dms, pdft_feff, pdft_
 from pyscf.mcpdft.otpd import get_ontop_pair_density
 from pyscf import __config__
 
+# TODO(ftMGGA): remove before requesting upstream review
+class FtMGGAPrototypeWarning (UserWarning):
+    '''Known problems of the fully-translated meta-GGA prototype'''
+
 FT_R0 = getattr(__config__, 'mcpdft_otfnal_ftransfnal_R0', 0.9)
 FT_R1 = getattr(__config__, 'mcpdft_otfnal_ftransfnal_R1', 1.15)
 FT_A = getattr(__config__, 'mcpdft_otfnal_ftransfnal_A', -475.60656009)
 FT_B = getattr(__config__, 'mcpdft_otfnal_ftransfnal_B', -379.47331922)
 FT_C = getattr(__config__, 'mcpdft_otfnal_ftransfnal_C', -85.38149682)
+
+# TODO(ftMGGA): tunable parameters of the von Weizsaecker (vW) clamp of the
+# fully-translated kinetic energy densities. The clamp itself, and the
+# smooth switching functions it is built from, are in the section "vW
+# enforcement on the translated spin kinetic energy densities" of
+# tfnal_derivs.py, which also explains what the clamp does. Each ftransfnal instance copies these into attributes of
+# the same name in lower case without the FT_ prefix (vw_clamp, vw_eps_max,
+# vw_delta, ...), which can be changed after construction.
+#
+# FT_VW_CLAMP: switch. False reproduces the unclamped ftMGGA translation
+#   (which can violate the vW bound, and even give negative tau). True keeps
+#   tau_s^t >= sigma_ss^t / (8 rho_s^t) for both spins (and, with
+#   FT_VW_RW = None, tau_a^t + tau_b^t = tau). On by default (with the raise
+#   of FT_VW_RW below) since 2026-12-17.
+# FT_VW_EPS_MAX: width of the "shoulders" of the clamp, as a fraction of the
+#   vW slack, once the ramp has finished (R >= R0 + FT_VW_DELTA).
+#   0 < eps_max < 1.
+#   Larger: the clamp is smoother (its k-th derivative scales like
+#     1/eps^(k-1)), but it changes tau^t at more points, by O(eps), including
+#     points (e.g., single determinants) inside the smoothing window where
+#     the unclamped translation already satisfies the bound.
+#   Smaller: closer to a hard clip, with larger second derivatives near the
+#     bound.
+#   The default 0.1 is a guess and has not been tuned.
+# FT_VW_DELTA: width in R of the ramp over which eps rises from 0 at R = R0
+#   to eps_max. 0 < delta <= R1 - R0. For R <= R0, eps = 0 and the clamp is a
+#   hard clip, which is exact for single determinants (which always satisfy
+#   the vW bound, possibly with equality) but has kinks where the unclamped
+#   translation crosses the bound. Inside [R0, R1] single-determinant
+#   exactness is already given up by the polynomial zeta, so the clamp
+#   is smooth there.
+#   Larger: smooth over less of the window near R0.
+#   Smaller: second derivatives near the bound become large just above R0,
+#     where in LiF the vW violations with rho_b^t > 1e-5 are densest
+#     (0.90 <= R < 0.95).
+#   These second derivatives enter only translation Hessians (d_jT_op),
+#   which are not yet implemented for meta-GGAs, not the L-PDFT effective
+#   Hamiltonian. The default 0.05 is a guess and has not been tuned.
+FT_VW_CLAMP = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_clamp', True)
+FT_VW_EPS_MAX = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eps_max', 0.1)
+FT_VW_DELTA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_delta', 0.05)
+# FT_VW_EPS_MIN: floor of the shoulder width, so that eps = eps_min +
+#   (eps_max - eps_min) S((R - R0) / delta). 0 gives the hard clip below R0
+#   described above. Any eps_min > 0 (default 1e-8) makes the clamp
+#   formally C^n everywhere, at the cost of an O(eps_min) change of tau^t at
+#   single determinants that sit on the bound (one-orbital spin densities),
+#   i.e., single-determinant exactness holds only in the limit eps_min -> 0.
+#   Second derivatives near the bound scale like 1/eps_min below R0.
+# FT_VW_RW: None, or the weight ratio rw = a_x/a_T >= 0 (np.inf allowed) of
+#   the vW raise of tau (see step 1 of the section "vW enforcement on the
+#   translated spin kinetic energy densities" in tfnal_derivs.py). None: no raise, and Sigma <= 0 points are
+#   left unclamped. Otherwise the spin-summed translated tau is raised
+#   (tau_a^t + tau_b^t = tau~ >= tau) before the tau_zeta clamp, so that both
+#   vW bounds hold everywhere, and rw sets how much of each violation is
+#   absorbed by raising tau (which keeps tau_Pi) rather than by clamping
+#   tau_zeta (which switches tau_Pi off).
+#   0: only as much raise as the clamp needs (Sigma~ > 0).
+#   np.inf: raise only; tau_Pi is kept everywhere but tau~ diverges as
+#     zeta -> 1.
+#   Only used if vw_clamp is True. The default 1.0 is a starting value from
+#   a LiF grid-level scan (SA(2)-CASSCF(2,2)/aug-cc-pVDZ, R = 3.5-4.5 A,
+#   grid levels 2-6; repeated with FT_VW_SMOOTH_ORDER = 2 on 2026-12-21):
+#   it keeps about 50-75% of the tau_Pi sensitivity of tau_m at the points
+#   where the enforcement acts (this diagnostic is reproducible only to
+#   about +-0.1 between runs), with a grid spread of the L-PDFT gap within
+#   0.25 kcal/mol of that of the clamp alone; larger rw keeps more tau_Pi
+#   but increases the grid spread (up to 1.4 kcal/mol at rw = inf). It has
+#   not been tuned on anything else.
+# FT_VW_ETA: width of the smooth maximum in the raise, and margin by which
+#   the raised Sigma stays positive, as a fraction of tau. Any eta > 0 makes
+#   the raise C^n, at the cost of an O(eta) raise at points that sit exactly
+#   on a vW bound (single determinants with one-orbital spin densities).
+FT_VW_EPS_MIN = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eps_min', 1e-8)
+FT_VW_RW = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_rw', 1.0)
+FT_VW_ETA = getattr(__config__, 'mcpdft_otfnal_ftransfnal_vw_eta', 1e-8)
+# FT_VW_SMOOTH_ORDER: integer n >= 1, the order of the smoothstep S_n from
+#   which every smooth switch of the clamp and the raise is built (see the
+#   section "Smooth switching functions of the vW enforcement" in
+#   tfnal_derivs.py). Every switch is then continuous through its n-th
+#   derivative.
+#   Larger: more continuous derivatives, but steeper slopes in the middle
+#     of each switching interval.
+#   n = 2 (C^2) is the smallest order for which the translation Hessians
+#   (d_jT_op) are continuous; they are not yet implemented for meta-GGAs.
+#   The default 2 has not been tuned.
+FT_VW_SMOOTH_ORDER = getattr(__config__,
+                             'mcpdft_otfnal_ftransfnal_vw_smooth_order', 2)
 
 OT_ALIAS = {
     'MC23': 'tMC23',
@@ -280,7 +372,7 @@ def energy_ot (ot, casdm1s, casdm2, mo_coeff, ncore, max_memory=2000, hermi=1):
         rho = np.asarray ([m[0] (0, ao, mask, xctype) for m in make_rho])
         t0 = logger.timer (ot, 'untransformed density', *t0)
         Pi = get_ontop_pair_density (ot, rho, ao, cascm2, mo_cas,
-            Pi_deriv, mask)
+            Pi_deriv, mask, with_lapl=False)
         t0 = logger.timer (ot, 'on-top pair density calculation', *t0)
         if rho.ndim == 2:
             rho = np.expand_dims (rho, 1)
@@ -499,7 +591,7 @@ class transfnal (otfnal):
 
         # For 0 <= ratio < 1 and 0 <= rho, correct spin density using on-top
         # density
-        nderiv_R = Pi.shape[0] if _fn_deriv else 1
+        nderiv_R = min (Pi.shape[0], 4) if _fn_deriv else 1
         R = self.get_ratio (Pi[0:nderiv_R,:], rho_avg[0:nderiv_R,:])
         zeta = self.get_zeta (R, fn_deriv=_fn_deriv)
 
@@ -769,6 +861,33 @@ class ftransfnal (transfnal):
             Cubic coefficient of polynomial smoothing function.
             Default = -85.38149682 chosen to make zeta continuous
             through its second derivative given the default R0 and R1.
+        vw_clamp : bool
+            Meta-GGAs only. If True, clamp the fully-translated kinetic
+            energy densities so that they satisfy the von Weizsaecker
+            bound. See tfnal_derivs._vw_clamp_tau. Default True.
+        vw_eps_max : float
+            Meta-GGAs with vw_clamp only. Width of the smooth shoulders of
+            the clamp. Default 0.1. See FT_VW_EPS_MAX in this module.
+        vw_delta : float
+            Meta-GGAs with vw_clamp only. Width in R of the ramp from a hard
+            clip at R0 to shoulders of width vw_eps_max. Default 0.05. See
+            FT_VW_DELTA in this module.
+        vw_eps_min : float
+            Meta-GGAs with vw_clamp only. Floor of the shoulder width (0:
+            hard clip below R0). See FT_VW_EPS_MIN in this module.
+        vw_rw : None or float
+            Meta-GGAs with vw_clamp only. None: no raise of tau. Otherwise
+            raise the translated tau~ = tau_a^t + tau_b^t before the clamp,
+            with weight ratio vw_rw between raising tau and clamping
+            tau_zeta. Default 1.0. See FT_VW_RW in this module.
+        vw_eta : float
+            Meta-GGAs with vw_clamp and vw_rw only. Smoothing width and
+            margin of the raise. See FT_VW_ETA in this module.
+        vw_smooth_order : int
+            Meta-GGAs with vw_clamp only. Order n >= 1 of the smoothstep
+            from which all switching functions of the clamp and the raise
+            are built (each is C^n). Default 2. See FT_VW_SMOOTH_ORDER in
+            this module.
     '''
 
     transl_prefix='ft'
@@ -780,6 +899,13 @@ class ftransfnal (transfnal):
         self.A=FT_A
         self.B=FT_B
         self.C=FT_C
+        self.vw_clamp=FT_VW_CLAMP
+        self.vw_eps_max=FT_VW_EPS_MAX
+        self.vw_delta=FT_VW_DELTA
+        self.vw_eps_min=FT_VW_EPS_MIN
+        self.vw_rw=FT_VW_RW
+        self.vw_eta=FT_VW_ETA
+        self.vw_smooth_order=FT_VW_SMOOTH_ORDER
         self.otxc = 'ft' + ks.xc
         self._numint = copy.copy (ks._numint)
         self._numint.libxc = libxc
@@ -800,7 +926,22 @@ class ftransfnal (transfnal):
         rho'_t^a += zeta' * rho / 2
         rho'_t^b -= zeta' * rho / 2
 
+        and, for meta-GGAs,
+
+        tau_t^a += (rho * tau_zeta + sigma_rho,zeta / 4) / 2
+        tau_t^b -= (rho * tau_zeta + sigma_rho,zeta / 4) / 2
+
+        where tau_a = 1/8 (nabla_r^2 - nabla_s^2) a(r+s;r-s)|(s=0) and
+        zeta(r,s) = Z(4 Pi(r+s;r-s)/|rho(r+s,r-s)|^2
+                      + 2 [1 - rho(r+s) rho(r-s)/|rho(r+s,r-s)|^2])
+        for Z the usual one-variable function of R (see "get_zeta"). The
+        Laplacian row (if present) is translated as in "translated".
+
         And the functional form of "zeta" is changed (see "get_zeta")
+
+        For meta-GGAs, if self.vw_clamp, the translated spin kinetic energy
+        densities are then corrected so that both satisfy the von
+        Weizsaecker bound (see tfnal_derivs._vw_clamp_tau).
 
         Args:
             Pi : ndarray of shape (*, ngrids)
@@ -812,20 +953,112 @@ class ftransfnal (transfnal):
             rho_ft : ndarray of shape (2,*,ngrids)
                 Fully-translated spin density (and derivatives)
         '''
+        rho_ft = self._get_rho_translated_unclamped (Pi, rho)
+        if rho.shape[1] <= 4: return rho_ft
+        vw_clamp = self._vw_clamp_params ()
+        if vw_clamp is not None:
+            R = self.get_ratio (Pi[0:4], (rho[0,0:4] + rho[1,0:4]) / 2)[0]
+            rho_ft[:,-1], skipped = tfnal_derivs._vw_clamp_tau (rho_ft, R,
+                **vw_clamp)
+            nskip = np.count_nonzero (skipped)
+            if nskip:
+                # TODO(ftMGGA): decide what to do where Sigma <= 0
+                warnings.warn (
+                    f"ftMGGA PROTOTYPE: vW clamp skipped at {nskip} grid "
+                    "points (Sigma <= 0 or zeta ~ 1); no tau_zeta satisfies "
+                    "both vW bounds there", FtMGGAPrototypeWarning,
+                    stacklevel=2)
+        # TODO(ftMGGA): decide what to do about negative translated tau
+        tau_ft = rho_ft[:,-1]
+        nneg = np.count_nonzero (tau_ft < 0)
+        if nneg:
+            warnings.warn (
+                f"ftMGGA PROTOTYPE: {nneg} of {tau_ft.size} translated "
+                f"spin kinetic energy densities are NEGATIVE (min "
+                f"{tau_ft.min ():.3e}); what libxc does with them is "
+                "unverified", FtMGGAPrototypeWarning, stacklevel=2)
+        return rho_ft
+
+    def _get_rho_translated_unclamped (self, Pi, rho):
+        ''' get_rho_translated without the vW enforcement '''
         nderiv_R = max (rho.shape[1], Pi.shape[0])
         if nderiv_R == 1: return transfnal.get_rho_translated (self, Pi, rho)
 
         # Spin density and first term of spin gradient in common with transfnal
         rho_avg = (rho[0,:,:] + rho[1,:,:]) / 2
+        is_mgga = rho.shape[1] > 4
         rho_ft, R, zeta = transfnal.get_rho_translated (self, Pi, rho,
-            _fn_deriv=1)
+            _fn_deriv=1+int(is_mgga))
 
         # Add propagation of chain rule through zeta
         w = (rho_avg[0] * zeta[1])[None,:] * R[1:4]
         rho_ft[0][1:4] += w
         rho_ft[1][1:4] -= w
 
+        if is_mgga:
+            assert (Pi.shape[0] > 4), Pi.shape
+            w = self._get_tau_zeta_terms (Pi, rho_avg, R, zeta)
+            rho_ft[0][-1] += w
+            rho_ft[1][-1] -= w
+
         return rho_ft
+
+    def _get_tau_zeta_terms (self, Pi, rho_avg, R, zeta):
+        r''' Compute the terms of the fully-translated kinetic spin density
+        involving derivatives of zeta,
+
+        w = (rho * tau_zeta + sigma_rho,zeta / 4) / 2
+
+        to be added to the alpha and subtracted from the beta kinetic energy
+        density. With zeta = Z(R~) and R~ = R + 2(1-K), at s=0
+
+        tau_zeta = Z'(R) tau_R~ + Z''(R) sigma_RR / 8
+        tau_R~ = 4 tau_Pi / rho^2 - 2 sigma_rho,Pi / rho^3
+                 + (3R-2) sigma_rho,rho / (4 rho^2) + 2 (2-R) tau_rho / rho
+        sigma_rho,zeta = Z'(R) sigma_rho,R
+
+        Args:
+            Pi : ndarray of shape (5+, ngrids)
+                on-top pair density, its gradient, and (last row) tau_Pi
+            rho_avg : ndarray of shape (5+, ngrids)
+                (rho[0] + rho[1]) / 2 with tau in the last row
+            R : ndarray of shape (4, ngrids)
+                ratio and its gradient (see "get_ratio")
+            zeta : ndarray of shape (3, ngrids)
+                zeta and its first two derivatives wrt R (see "get_zeta")
+
+        Returns:
+            w : ndarray of shape (ngrids)
+        '''
+        w = np.zeros_like (rho_avg[0])
+        idx = (rho_avg[0] >= (1e-15 / 2)) & (zeta[1] != 0)
+        rho0 = 2 * rho_avg[0,idx]
+        drho = 2 * rho_avg[1:4,idx]
+        tau_rho = 2 * rho_avg[-1,idx]
+        R0, dR = R[0,idx], R[1:4,idx]
+        z1, z2 = zeta[1,idx], zeta[2,idx]
+        sigma_rr = (drho * drho).sum (0)
+        sigma_rP = (drho * Pi[1:4,idx]).sum (0)
+        sigma_rR = (drho * dR).sum (0)
+        sigma_RR = (dR * dR).sum (0)
+        tau_Rt = 4 * Pi[-1,idx] / rho0
+        tau_Rt -= 2 * sigma_rP / (rho0 * rho0)
+        tau_Rt += (3*R0 - 2) * sigma_rr / (4 * rho0)
+        tau_Rt += 2 * (2 - R0) * tau_rho
+        tau_Rt /= rho0
+        tau_zeta = z1 * tau_Rt + z2 * sigma_RR / 8
+        w[idx] = (rho0 * tau_zeta + z1 * sigma_rR / 4) / 2
+        return w
+
+    def _vw_clamp_params (self):
+        ''' Keyword arguments of tfnal_derivs._vw_clamp_tau, or None if the vW
+        clamp is switched off. See FT_VW_CLAMP etc. in this module. '''
+        if not getattr (self, 'vw_clamp', False): return None
+        return {'eps_max': self.vw_eps_max, 'delta': self.vw_delta,
+                'R0': self.R0, 'eps_min': getattr (self, 'vw_eps_min', 0.0),
+                'rw': getattr (self, 'vw_rw', None),
+                'eta': getattr (self, 'vw_eta', 0.0),
+                'order': getattr (self, 'vw_smooth_order', 2)}
 
     def get_zeta (self, R, fn_deriv=1):
         r''' Compute the intermediate zeta used to compute the translated spin
@@ -891,6 +1124,8 @@ class ftransfnal (transfnal):
             derivatives. The potential must be spin-symmetric in
             pair-density functional theory.
         '''
+        if self.dens_deriv > 1:
+            return self._jT_op_mgga (x, rho, Pi)
         ntc = 2 + int(self.dens_deriv>0)
         ncol = 2 + 3*int(self.dens_deriv>0)
         ngrid = rho.shape[-1]
@@ -902,6 +1137,31 @@ class ftransfnal (transfnal):
         if self.dens_deriv > 0:
             jTx[:] += tfnal_derivs._ftGGA_jT_op (x, rho, Pi, R, zeta)
         return jTx
+
+    def _jT_op_mgga (self, x, rho, Pi):
+        ''' jT_op for fully-translated meta-GGAs. Returns 7 rows in the basis
+        (rho, Pi, |rho'|^2, rho'.Pi', |Pi'|^2, tau, tau_Pi) '''
+        ngrid = rho.shape[-1]
+        jTx = np.zeros ((7,ngrid), dtype=x[0].dtype)
+        rho = rho.sum (0)
+        assert (rho.shape[0] == 5), rho.shape
+        assert (Pi.shape[0] == 5), Pi.shape
+        R = self.get_ratio (Pi[0:4,:], rho[0:4,:]/2)
+        zeta = self.get_zeta (R[0], fn_deriv=3)
+        jTx[:2] = tfnal_derivs._gentLDA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:3] += tfnal_derivs._tGGA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:5] += tfnal_derivs._ftGGA_jT_op (x, rho, Pi, R, zeta)
+        jTx[:] += tfnal_derivs._ftMGGA_jT_op (x, rho, Pi, R, zeta,
+            vw_clamp=self._vw_clamp_params ())
+        return jTx
+
+    # See tfnal_derivs._libxc_mgga_chain_rule
+    _libxc_mgga_chain_rule = True
+
+    # TODO(ftMGGA): decide. None: pass the translated tau to libxc as is
+    # (libxc then caps sigma_ss at 8 rho_s tau_s). 'vW': first raise tau_s to
+    # sigma_ss / (8 rho_s). See tfnal_derivs._apply_tau_floor.
+    tau_floor = None
 
     def d_jT_op (self, x, rho, Pi, **kwargs):
         r''' Evaluate the x.(nabla j) contribution to the second density
@@ -944,7 +1204,19 @@ def _sanity_check_ftot(xc_code):
     raise the warning for fully-translated MGGAs or custom functionals.
     '''
     xc_type = libxc.xc_type(xc_code)
-    if xc_type not in ['LDA', 'GGA']:
+    if xc_type == 'MGGA':
+        if libxc.needs_laplacian (xc_code):
+            raise NotImplementedError (
+                "fully-translated meta-GGA on-top functionals that depend "
+                "on the Laplacian of the density")
+        # TODO(ftMGGA): remove once the prototype is validated
+        warnings.warn ("fully-translated MGGA on-top functionals are a "
+                       "PROTOTYPE: smoothing of zeta(r,s) is unvalidated, "
+                       "the treatment of negative translated tau is "
+                       "undecided, and second derivatives (feff, nuclear "
+                       "gradients) are not implemented; do NOT trust these "
+                       "energies", FtMGGAPrototypeWarning)
+    elif xc_type not in ['LDA', 'GGA']:
         msg = f"fully-translated {xc_type} on-top functionals are not defined"
         raise NotImplementedError(msg)
 
@@ -956,7 +1228,6 @@ def get_transfnal (mol, otxc):
         fnal_class = transfnal
     elif otxc.upper ().startswith ('FT'):
         xc_base = otxc[2:]
-        _sanity_check_ftot(xc_base)
         fnal_class = ftransfnal
     else:
         raise NotImplementedError (
@@ -965,6 +1236,8 @@ def get_transfnal (mol, otxc):
         )
     # Try to register the functional with libxc, if not already done
     xc_base = _get_registered_ot_functional (xc_base, mol)
+    if fnal_class is ftransfnal:
+        _sanity_check_ftot(xc_base)
 
     xc_base = OT_HYB_ALIAS.get (xc_base.upper (), xc_base)
 
@@ -983,7 +1256,6 @@ def get_transfnal (mol, otxc):
     return fnal_class (ks)
 
 class colle_salvetti_corr (otfnal):
-
 
     def __init__(self, mol, **kwargs):
         super().__init__(mol, **kwargs)
@@ -1004,6 +1276,9 @@ class colle_salvetti_corr (otfnal):
         r''' Colle & Salvetti, Theor. Chim. Acta 37, 329 (1975)
         see also Lee, Yang, Parr, Phys. Rev. B 37, 785 (1988)
         [Eq. (3)]'''
+        # TODO: The meaning of Pi[4] has changed since this broken code was originally written.
+        # It used to mean nabla_u^2 Pi(r+u/2;r-u/2)|u=0 (u = r1-r2), which can now be recovered as
+        # (Pi[4] - 8*Pi[5])/4. See the docstring of otpd.get_ontop_pair_density.
 
         a, b, c, d = self.CS_a, self.CS_b, self.CS_c, self.CS_d
         rho_tot = rho[0,0] + rho[1,0]
